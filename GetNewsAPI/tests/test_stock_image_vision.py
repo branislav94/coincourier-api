@@ -210,6 +210,56 @@ class VisionPublishingTests(unittest.TestCase):
                 http.assert_not_called()
                 self.assertEqual(list(self.state_dir.iterdir()), [])
 
+    def test_6843_published_record_lead_preserves_featured_stock_after_vision_abstains(self) -> None:
+        """Replay the DEV financial-record control through the real rescue pipeline."""
+        article = {
+            **rescue_fixtures.ARTICLE,
+            "id": 6843,
+            "title": "Bitcoin ETF Outflows Top $5.78 Billion in November 2026",
+            "seo_focus": "Bitcoin ETF outflows November",
+            "news_url": "https://dev.coincourier.io/bitcoin-etf-outflows-november-2026-5/",
+            # First visible paragraph from the public DEV WordPress post.
+            "full_text": (
+                '<p>U.S. spot <a href="/category/bitcoin/">Bitcoin</a> ETFs posted approximately '
+                '$5.78 billion in net outflows between November 2 and November 27, 2026. '
+                'The total covered 19 trading days and included 17 outflow sessions and two inflow sessions. '
+                'Compiled figures from Farside data showed the amount exceeded the previous monthly record '
+                'of $4.51 billion set in June 2026. The November total remained incomplete at the '
+                'December 1, 2026, 11:35 UTC data cutoff.</p>'
+            ),
+        }
+        item = rescue_fixtures.stock("pexels", "8369588", 0.6105)
+        item.subject_text = "Bitcoin coins around a trading chart"
+        item.photo_description = item.subject_text
+        response = google_response(("Cryptocurrency", 0.96), ("Finance", 0.91), ("Coin", 0.84))
+
+        with self.assertLogs("image_search.vision", level="INFO") as logs:
+            metadata, http, wp, generation, downloader, events = self.publish_fixture(
+                [(item, "green")], article=article, subject_mode="enforce", responses=(response,),
+            )
+
+        http.assert_called_once()
+        self.assertEqual(http.call_args.args, ("https://vision.googleapis.com/v1/images:annotate",))
+        self.assertEqual(len(http.call_args.kwargs["json"]["requests"]), 1)
+        self.assertEqual(len(logs.output), 1)
+        for field in (
+            f"article={article_correlation_id(article)}", "provider=pexels", "asset_id=8369588",
+            "mode=enforce", "decision=abstain", "reason=insufficient_evidence",
+            "status=submitted", "units_reserved=1",
+        ):
+            self.assertIn(field, logs.output[0])
+
+        self.assertEqual(events, ["vision", "media", "media/701", "posts"])
+        self.assertEqual(downloader.calls, [item.usable_url])
+        self.assertEqual(metadata["asset_key"], "pexels:8369588")
+        self.assertTrue(metadata["emergency_stock_rescue"])
+        self.assertFalse(metadata["strict_stock_selected"])
+        self.assertEqual(metadata["original_score"], 0.6105)
+        self.assertEqual(metadata["original_threshold"], 0.72)
+        self.assertEqual(wp.call_args_list[1].kwargs["json"]["alt_text"], item.photo_description)
+        self.assertEqual(wp.call_args.kwargs["json"]["featured_media"], 701)
+        generation.assert_not_called()
+
     def test_shadow_uses_prepared_crop_and_preserves_publication_and_credit(self):
         def images():
             return [(rescue_fixtures.stock("pixabay", "1346727", 0.76), "green"),

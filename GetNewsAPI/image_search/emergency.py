@@ -199,9 +199,15 @@ def create_rescue_context(
             group_reuse[root] = "local_history_identity_reuse"
         elif candidate_recent_wp_usage(candidate, recent_wp_usage) and root not in group_reuse:
             group_reuse[root] = "wordpress_history_reuse"
-    for index, candidate in enumerate(candidates):
+    # Every delivery in a known asset group shares the rescue subject decision.
+    subject_rejected_groups = {
+        context.candidate_groups[id(candidate)] for candidate in candidates
+        if candidate.asset_key in subject_rejected
+    }
+    for candidate in candidates:
+        root = context.candidate_groups[id(candidate)]
         try:
-            hard_reason = 'context_mismatch' if candidate.asset_key in subject_rejected else ''
+            hard_reason = 'context_mismatch' if root in subject_rejected_groups else ''
             if not hard_reason:
                 hard_reason = _hard_safety_reason(candidate, context)
         except Exception:
@@ -215,7 +221,6 @@ def create_rescue_context(
         reasons: list[str] = []
         if candidate.final_score < candidate.provider_threshold:
             reasons.append("score_below_threshold")
-        root = find(index)
         if root in group_reuse:
             reasons.append(group_reuse[root])
         context.entries.append(StockRescueCandidate(candidate, tuple(reasons), group_index=root))

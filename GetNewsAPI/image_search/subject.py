@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .context import ORDINARY_WORD_PROJECTS, PROJECT_ALIASES, STRONG_CRYPTO_CONTEXT, _plain_text
-from .queries import normalize_terms
+from .queries import MARKET_TERMS, normalize_terms
 
 
 _ASSET_ALIASES = {
@@ -47,6 +47,22 @@ _ASSET_COMPARISON = re.compile(
 _SECONDARY_CONTEXT = re.compile(r'\b(?:amid|against the backdrop of|following|despite)\b', re.IGNORECASE)
 _SENTENCE_BREAK = re.compile(r'(?<!\bvs)[.!?]\s', re.IGNORECASE)
 _MARKET_TERMS = frozenset({'futures', 'liquidation', 'liquidations', 'market', 'markets', 'trading'})
+_RESCUE_MARKET_TERMS = _MARKET_TERMS | MARKET_TERMS | {'etfs', 'inflows', 'outflows', 'prices', 'selloff', 'rally'}
+# An ETF can establish market context, but only other terms establish crypto context.
+_RESCUE_CRYPTO_TERMS = STRONG_CRYPTO_CONTEXT - {'etf'}
+_PERCENTAGE_MOVE = re.compile(
+    r'\b(?P<asset>[a-z0-9]+)(?:[’\']s)?(?: prices?)?\s+(?:(?:has|had|is|was)\s+)?'
+    r'(?:fell|falls?|fallen|drop(?:ped|s)?|slid|declin(?:e|ed|es)|'
+    r'rose|ris(?:e|en|es)|gain(?:ed|s)?|lost|los(?:e|es)|jump(?:ed|s)?|'
+    r'surg(?:e|ed|es)|plung(?:e|ed|es)|slip(?:ped|s)?|climb(?:ed|s)?|up|down)'
+    r'\s+(?:by\s+)?\d+(?:[.,]\d+)?\s*(?:%|percent\b)',
+    re.I,
+)
+_RACING_WATERCRAFT = re.compile(r'\b(?:racing[ -]boats?|power[ -]?boats?|speed[ -]?boats?)\b', re.I)
+_WATERCRAFT_CONNECTION = re.compile(
+    r'\b(?:motor[ -]?boats?|boat races?|boat racing|boating|sailing|sailboats?|yachts?|regattas?|watercraft)\b',
+    re.I,
+)
 
 # Only descriptions of concrete, unrelated subjects qualify. Words such as
 # 'record', 'vault' and 'bridge' are insufficient on their own.
@@ -152,7 +168,9 @@ def _subject_label(assets: set[str]) -> str:
     return ','.join(sorted(assets)[:6]) or 'crypto'
 
 
-def assess_subject(article: dict[str, Any], candidate: SubjectCandidate) -> SubjectAssessment:
+def assess_subject(
+    article: dict[str, Any], candidate: SubjectCandidate, *, route: str = 'strict',
+) -> SubjectAssessment:
     '''Return a rejection only when the descriptive evidence supports a conflict.'''
     image = _visible_text(candidate.subject_text, limit=1200)
     if not image:
@@ -173,6 +191,19 @@ def assess_subject(article: dict[str, Any], candidate: SubjectCandidate) -> Subj
         compared_assets = _assets(lead_sentence, tickers=tickers)
         if len(compared_assets) == 2 and article_assets & compared_assets:
             article_assets.update(compared_assets)
+    if route == 'rescue' and _RACING_WATERCRAFT.search(image):
+        story = f'{headline} {lead}'
+        story_terms = set(normalize_terms(story))
+        crypto_market = (article_assets or story_terms & _RESCUE_CRYPTO_TERMS) and story_terms & _RESCUE_MARKET_TERMS
+        asset_moved = any(
+            _assets(match['asset'], tickers=tickers)
+            for sentence in (headline, lead)
+            for match in _PERCENTAGE_MOVE.finditer(sentence)
+        )
+        if (crypto_market or asset_moved) and not (
+            _RACING_WATERCRAFT.search(story) or _WATERCRAFT_CONNECTION.search(story)
+        ):
+            return SubjectAssessment('unrelated_subject', _subject_label(article_assets), 'racing_watercraft')
     if not article_assets and not crypto_headline:
         return SubjectAssessment()
 
