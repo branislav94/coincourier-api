@@ -175,6 +175,8 @@ class StockSubjectSelectionTests(unittest.TestCase):
                  'racing boat', ''),
                 ({'title': 'Bitcoin wallet software upgrade', 'seo_focus': 'bitcoin price'}, 'speedboat', ''),
                 ({'title': 'Stock prices fell in late trading'}, 'powerboat', ''),
+                ({'title': 'Ethereum rose by 2.5 percent'}, 'powerboat', 'context_mismatch'),
+                ({'title': 'Bitcoin wallet users fell 23%'}, 'racing boat', ''),
             ):
                 with self.subTest(provider=adapter.provider_name, article=article, description=description):
                     candidate = adapter.normalize_candidate(photo(20120, description), 'racing boat', 0)

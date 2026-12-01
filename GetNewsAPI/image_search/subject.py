@@ -48,9 +48,20 @@ _SECONDARY_CONTEXT = re.compile(r'\b(?:amid|against the backdrop of|following|de
 _SENTENCE_BREAK = re.compile(r'(?<!\bvs)[.!?]\s', re.IGNORECASE)
 _MARKET_TERMS = frozenset({'futures', 'liquidation', 'liquidations', 'market', 'markets', 'trading'})
 _RESCUE_MARKET_TERMS = _MARKET_TERMS | MARKET_TERMS | {'etfs', 'inflows', 'outflows', 'prices', 'selloff', 'rally'}
+# An ETF can establish market context, but only other terms establish crypto context.
+_RESCUE_CRYPTO_TERMS = STRONG_CRYPTO_CONTEXT - {'etf'}
+_PERCENTAGE_MOVE = re.compile(
+    r'\b(?P<asset>[a-z0-9]+)(?:[’\']s)?(?: prices?)?\s+(?:(?:has|had|is|was)\s+)?'
+    r'(?:fell|falls?|fallen|drop(?:ped|s)?|slid|declin(?:e|ed|es)|'
+    r'rose|ris(?:e|en|es)|gain(?:ed|s)?|lost|los(?:e|es)|jump(?:ed|s)?|'
+    r'surg(?:e|ed|es)|plung(?:e|ed|es)|slip(?:ped|s)?|climb(?:ed|s)?|up|down)'
+    r'\s+(?:by\s+)?\d+(?:[.,]\d+)?\s*(?:%|percent\b)',
+    re.I,
+)
 _RACING_WATERCRAFT = re.compile(r'\b(?:racing[ -]boats?|power[ -]?boats?|speed[ -]?boats?)\b', re.I)
 _WATERCRAFT_CONNECTION = re.compile(
-    r'\b(?:boat races?|boat racing|boating|sailing|sailboats?|yachts?|regattas?|watercraft)\b', re.I,
+    r'\b(?:motor[ -]?boats?|boat races?|boat racing|boating|sailing|sailboats?|yachts?|regattas?|watercraft)\b',
+    re.I,
 )
 
 # Only descriptions of concrete, unrelated subjects qualify. Words such as
@@ -183,10 +194,14 @@ def assess_subject(
     if route == 'rescue' and _RACING_WATERCRAFT.search(image):
         story = f'{headline} {lead}'
         story_terms = set(normalize_terms(story))
-        if (
-            (article_assets or story_terms & STRONG_CRYPTO_CONTEXT)
-            and story_terms & _RESCUE_MARKET_TERMS
-            and not (_RACING_WATERCRAFT.search(story) or _WATERCRAFT_CONNECTION.search(story))
+        crypto_market = (article_assets or story_terms & _RESCUE_CRYPTO_TERMS) and story_terms & _RESCUE_MARKET_TERMS
+        asset_moved = any(
+            _assets(match['asset'], tickers=tickers)
+            for sentence in (headline, lead)
+            for match in _PERCENTAGE_MOVE.finditer(sentence)
+        )
+        if (crypto_market or asset_moved) and not (
+            _RACING_WATERCRAFT.search(story) or _WATERCRAFT_CONNECTION.search(story)
         ):
             return SubjectAssessment('unrelated_subject', _subject_label(article_assets), 'racing_watercraft')
     if not article_assets and not crypto_headline:

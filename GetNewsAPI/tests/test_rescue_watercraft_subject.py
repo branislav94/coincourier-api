@@ -174,9 +174,12 @@ class RescueWatercraftSubjectTests(unittest.TestCase):
         )
 
 
-    def assert_boat_diagnostic(self, result: PublishedFixture, *, mode: str, decision: str) -> None:
+    def assert_boat_diagnostic(
+        self, result: PublishedFixture, *, mode: str, decision: str,
+        article: dict[str, Any] = BOAT_ARTICLE,
+    ) -> None:
         '''Assert the observed boat and existing route are named in the decision.'''
-        identity = f'[IMG-SUBJECT] article={article_correlation_id(BOAT_ARTICLE)} provider=pixabay asset_id=2784250'
+        identity = f'[IMG-SUBJECT] article={article_correlation_id(article)} provider=pixabay asset_id=2784250'
         route = f'route=rescue mode={mode} decision={decision}'
         self.assertTrue(any(
             identity in line and route in line and 'image_subject=racing_watercraft reason=unrelated_subject' in line
@@ -232,6 +235,56 @@ class RescueWatercraftSubjectTests(unittest.TestCase):
             'grok', BOAT_ARTICLE['title'], BOAT_ARTICLE['hashtags'], fallback_used=False,
         )
         self.assert_boat_diagnostic(result, mode='enforce', decision='reject')
+
+    def test_watercraft_rescue_distinguishes_market_moves_sponsorship_and_oil_etfs(self) -> None:
+        cases = (
+            (
+                9201, 'Bitcoin fell 23% in November.', 'Bitcoin fell 23% in November.',
+                'Bitcoin November performance', 'bitcoin,markets', True,
+            ),
+            (
+                9202, 'Bitcoin trading platform sponsors offshore motorboat championship.',
+                'A Bitcoin trading platform is sponsoring an offshore motorboat championship.',
+                'offshore motorboat championship', 'bitcoin,motorboat', False,
+            ),
+            (
+                9203, 'Oil ETF posts quarterly inflows.',
+                'Investors put money into an oil ETF during the quarter.',
+                'oil ETF quarterly inflows', 'oil,markets', False,
+            ),
+        )
+        hit = racing_boat_hit()
+        for article_id, title, lead, focus, tags, market_mismatch in cases:
+            article = {
+                **WP_FIXTURE, 'id': article_id, 'title': title, 'full_text': f'<p>{lead}</p>',
+                'seo_focus': focus, 'hashtags': tags, 'seo_meta': lead,
+                'news_url': f'https://news.example.org/article-{article_id}',
+            }
+            off = self.publish_fixture(article, hits=(hit,), mode='off', generated=True)
+            for mode in ('off', 'shadow', 'enforce'):
+                with self.subTest(title=title, mode=mode):
+                    result = off if mode == 'off' else self.publish_fixture(
+                        article, hits=(hit,), mode=mode, generated=True,
+                    )
+                    self.assertEqual(result.queries, off.queries)
+                    if market_mismatch and mode == 'enforce':
+                        self.assertEqual(result.downloads, [])
+                        self.assertFalse(result.metadata['emergency_selected'])
+                        self.assertEqual(result.metadata['provider'], 'grok')
+                        result.generation.assert_called_once_with('grok', title, tags, fallback_used=False)
+                    else:
+                        self.assertEqual(result.metadata['asset_key'], BOAT_ASSET)
+                        self.assertTrue(result.metadata['emergency_stock_rescue'])
+                        self.assertEqual(result.downloads, [(BOAT_ASSET, hit['largeImageURL'])])
+                        self.assertEqual(result.media_details['alt_text'], 'racing boat')
+                        self.assertEqual(result.post_payload, off.post_payload)
+                        self.assertEqual(result.media_details, off.media_details)
+                        result.generation.assert_not_called()
+                    if market_mismatch and mode != 'off':
+                        decision = 'reject' if mode == 'enforce' else 'would_reject'
+                        self.assert_boat_diagnostic(result, mode=mode, decision=decision, article=article)
+                    else:
+                        self.assertFalse(any('image_subject=racing_watercraft' in line for line in result.logs))
 
     def test_6843_keeps_the_eligible_chart_photo_and_featured_media(self) -> None:
         photo = pexels_photo(8369588, 'Bitcoin coins around a trading chart')
