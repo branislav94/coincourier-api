@@ -9,11 +9,14 @@ from typing import Any
 import unittest
 from unittest.mock import patch
 
+import stock_images
 from image_search import emergency, selection
+from image_search.license_policy import ImageLicensePolicy
 from image_search.models import DownloadedImage, ImageCandidate, ImageSearchResult
 from image_search.provider import ImageSearchProvider
 from image_search.providers.pexels import PexelsProvider
 from image_search.providers.pixabay import PixabayProvider
+from image_search.subject_policy import subject_rejection_reason
 from publishing.wordpress import publisher
 
 
@@ -155,6 +158,71 @@ def select(
 
 
 class StockSubjectSelectionTests(unittest.TestCase):
+    def test_rescue_boat_conflict_requires_explicit_subject_and_crypto_market_evidence(self) -> None:
+        market = {
+            'title': 'Bitcoin trades lower during November',
+            'full_text': '<p>ETF outflows added pressure to the Bitcoin price.</p>',
+        }
+        for provider_type, photo in ((PexelsProvider, pexels_photo), (PixabayProvider, pixabay_hit)):
+            adapter = provider_type(enabled=False)
+            for article, description, reason in (
+                (market, 'racing boat', 'context_mismatch'),
+                (market, 'Powerboat at full throttle', 'context_mismatch'),
+                (market, 'Bitcoin logo on a speedboat', 'context_mismatch'),
+                (market, 'speed, race, performance', ''),
+                (market, '', ''),
+                ({**market, 'full_text': market['full_text'] + '<p>A Bitcoin company sponsored a powerboat race.</p>'},
+                 'racing boat', ''),
+                ({'title': 'Bitcoin wallet software upgrade', 'seo_focus': 'bitcoin price'}, 'speedboat', ''),
+                ({'title': 'Stock prices fell in late trading'}, 'powerboat', ''),
+            ):
+                with self.subTest(provider=adapter.provider_name, article=article, description=description):
+                    candidate = adapter.normalize_candidate(photo(20120, description), 'racing boat', 0)
+                    assert candidate is not None
+                    self.assertEqual(
+                        subject_rejection_reason(candidate, article, mode='enforce', route='rescue', correlation='fixture'),
+                        reason,
+                    )
+
+    def test_rescue_watercraft_rule_preserves_v2_strict_and_v1_selection(self) -> None:
+        article = {'title': 'Bitcoin prices fall amid ETF outflows'}
+        photo = pexels_photo(20121, 'Red racing boat')
+        providers, _ = providers_for(photos=[photo])
+        downloads = FixtureDownloads()
+        with subject_mode('enforce'):
+            strict = select(article, providers, downloads)
+        self.assertIsNotNone(strict.candidate)
+        self.assertEqual(strict.rejection_counts, {})
+        self.assertEqual(downloads.calls, ['pexels:20121'])
+
+        with (
+            patch.multiple(stock_images, PEXELS_ENABLED=True, PEXELS_API_KEY='fixture',
+                           PEXELS_MIN_SCORE=0.0, STOCK_IMAGE_SUBJECT_MODE='enforce'),
+            patch.object(stock_images, '_get_json', return_value={'photos': [photo]}) as request,
+            patch.object(stock_images, 'load_stock_image_usage', return_value=[]),
+            patch.object(stock_images, 'load_recent_wp_stock_usage', return_value=[]),
+        ):
+            legacy = stock_images.find_stock_image(article, providers=('pexels',))
+        assert legacy is not None
+        self.assertEqual(legacy.asset_key, 'pexels:20121')
+        request.assert_called_once()
+
+    def test_rescue_rejects_sparse_alternate_delivery_of_the_same_asset(self) -> None:
+        described = PexelsProvider(enabled=False).normalize_candidate(pexels_photo(20122, 'Speedboat'), 'bitcoin', 0)
+        sparse = PixabayProvider(enabled=False).normalize_candidate(pixabay_hit(20123, ''), 'bitcoin', 0)
+        assert described is not None and sparse is not None
+        sparse.canonical_source = described.canonical_source
+        for mode, expected in (('shadow', [described, sparse]), ('enforce', [])):
+            with self.subTest(mode=mode), subject_mode(mode):
+                context = emergency.create_rescue_context(
+                    [described, sparse], provider_precedence=('pexels', 'pixabay'),
+                    downloader=FixtureDownloads(), license_policy=ImageLicensePolicy(()),
+                    local_usage=[], recent_wp_usage=[], article_correlation_id='fixture',
+                    article_context={'title': 'Bitcoin prices fall'},
+                )
+                self.assertEqual(context.candidate_groups[id(described)], context.candidate_groups[id(sparse)])
+                self.assertEqual([entry.candidate for entry in context.entries], expected)
+
     def test_audit_mismatches_are_hard_rejections_in_both_routes(self) -> None:
         for example in MISMATCHES:
             asset_id = example.wordpress_id + 10000

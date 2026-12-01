@@ -50,7 +50,7 @@ def subject_rejection_reason(
     if mode == 'off':
         return ''
     try:
-        assessment = assess_subject(article, candidate)
+        assessment = assess_subject(article, candidate, route=route)
     except Exception:
         logger.warning('[IMG-SUBJECT] article=%s route=%s mode=%s reason=assessment_error', correlation, route, mode)
         return ''
