@@ -15,7 +15,7 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from image_search.license_policy import normalize_license_name
-from image_search.providers.wikimedia import _parse_license
+from image_search.providers.wikimedia import FLICKR_PHOTO_URL, _parse_license
 
 from .media import MediaMetadataError, validate_required_attribution
 
@@ -285,12 +285,17 @@ def build_public_attribution(
         creator = ""
     structural_urls = {source, license_url, *creator_urls}
     notices: list[str] = []
-    for value in (metadata.get("credit"), metadata.get("attribution_notice")):
-        notice, links = _notice(value, structural_urls=structural_urls)
+    flickr_url = ''
+    for field in ('credit', 'attribution_notice'):
+        notice, links = _notice(metadata.get(field), structural_urls=structural_urls)
         if links:
-            # Custom credit URIs cannot be silently removed or replaced with an
-            # unusable anchor in a plain-text public credit. Try another asset.
-            raise MediaMetadataError("attribution_missing")
+            if (provider != 'wikimedia' or field != 'credit' or links != [metadata.get('flickr_source_url')]
+                    or not FLICKR_PHOTO_URL.fullmatch(links[0])):
+                raise MediaMetadataError('attribution_missing')
+            _, audit_links = _notice(full_audit, structural_urls=structural_urls)
+            if links[0] not in audit_links:
+                raise MediaMetadataError('attribution_missing')
+            flickr_url = links[0]
         if notice and notice.lower() not in {"own work", creator.lower(), title.lower()}:
             if notice not in _notice(full_audit, structural_urls=structural_urls)[0]:
                 raise MediaMetadataError("attribution_missing")
@@ -328,7 +333,11 @@ def build_public_attribution(
         parts.append("Cropped")
     parts.extend(dict.fromkeys(notices))
     caption = " · ".join(parts)
-    if len(caption) > MAX_PUBLIC_TEXT_CHARS or not _plain_caption_valid(caption):
+    if not _plain_caption_valid(caption):
+        raise MediaMetadataError('attribution_too_large')
+    if flickr_url:
+        caption += f' · Flickr: {flickr_url}'
+    if len(caption) > MAX_PUBLIC_TEXT_CHARS:
         raise MediaMetadataError("attribution_too_large")
     validate_required_attribution(caption)
     return caption, description

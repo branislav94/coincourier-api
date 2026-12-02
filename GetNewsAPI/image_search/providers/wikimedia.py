@@ -6,6 +6,7 @@ import math
 import re
 from typing import Any
 from urllib.parse import parse_qsl, quote, urlsplit
+from xml.etree import ElementTree
 
 from config import IMAGE_SEARCH_RESULTS_PER_QUERY, WIKIMEDIA_ENABLED, WIKIMEDIA_MIN_SCORE, WIKIMEDIA_PER_PAGE
 
@@ -28,6 +29,14 @@ ORIGINAL_TRACKING_PARAMETERS = frozenset({"utm_source", "utm_campaign", "utm_con
 _VERSIONS = r"(?:1\.0|2\.0|2\.5|3\.0|4\.0)"
 _CC_BY_LABEL = re.compile(rf"(?:CC BY|Creative Commons Attribution) ({_VERSIONS})(?: International)?", re.I)
 _URL_SUFFIX = r"(?:/(?:deed(?:\.[A-Za-z-]+)?|legalcode(?:\.[A-Za-z-]+)?))?/?"
+FLICKR_PHOTO_URL = re.compile(r'https://(?:www\.)?flickr\.com/photos/[A-Za-z0-9][A-Za-z0-9_@.-]*/[1-9][0-9]*/?')
+_CREDIT_OR_LINK = re.compile(
+    r'[<>/@\\©]|&(?:#|\w+;)|\w\.\w|\b(?:credit\w*|attribut\w*|copyright\w*|courtesy|'
+    r'licen[cs]\w*|permission\w*|rights?|link\w*|please|must|require\w*|only|terms|'
+    r'no|not|use[ds]?|usage|commercial\w*|distribut\w*|reproduc\w*|modif\w*|mention\w*|'
+    r'approv\w*|request\w*|payment|fee|embargo)\b',
+    re.IGNORECASE,
+)
 
 
 class _MetadataText(HTMLParser):
@@ -84,6 +93,49 @@ def _text(value: object, *, preserve_links: bool = True) -> str:
 def _metadata_value(metadata: dict[str, Any], key: str) -> str:
     value = metadata.get(key)
     return str(value.get("value") or "") if isinstance(value, dict) else ""
+
+
+def _flickr_source_url(metadata: dict[str, Any], artist: str) -> str:
+    '''Recognize a source-only photo URL. The Commons description can carry separate credit instructions.'''
+    credit = _metadata_value(metadata, 'Credit').strip()
+    if 'flickr.com/photos/' not in credit:
+        return ''
+    url = credit
+    if credit.startswith('<a '):
+        # Inspect the original href before the general metadata normalizer strips markup.
+        if credit.count('<') != 2:
+            return ''
+        try:
+            anchor = ElementTree.fromstring(credit)
+        except (ElementTree.ParseError, UnicodeError):
+            return ''
+        url = (anchor.text or '').strip()
+        if (anchor.tag != 'a' or len(anchor) or anchor.get('href') != url
+                or set(anchor.attrib) - {'href', 'rel', 'class'}):
+            return ''
+    if not FLICKR_PHOTO_URL.fullmatch(url) or _metadata_value(metadata, 'Attribution').strip():
+        return ''
+    description = _metadata_value(metadata, 'ImageDescription').strip()
+    if not description or len(description) > 4000 or _CREDIT_OR_LINK.search(description):
+        return ''
+    title = _metadata_value(metadata, 'ObjectName').strip().rstrip('.').casefold()
+    description = description.rstrip('.').casefold()
+    if not title:
+        return ''
+    if description == title:
+        return url
+    # Only a short scene qualifier (e.g. "in hand") and the creator's byline
+    # may add words beyond the title. Never infer terms from arbitrary prose.
+    scene, _, byline = description.rpartition('. ')
+    if not scene.startswith(title):
+        return ''
+    qualifier = scene[len(title):]
+    if qualifier and not re.fullmatch(r' (?:in|on) (?:an? |the )?[a-z]+', qualifier):
+        return ''
+    byline_pattern = r'(?:stock )?(?:photography|photograph|photo|image) by ' + re.escape(artist.casefold())
+    if not re.fullmatch(byline_pattern, byline):
+        return ''
+    return url
 
 
 def _positive_int(value: object) -> int | None:
@@ -344,7 +396,7 @@ class WikimediaProvider(ImageSearchProvider):
             (description for part in reversed(subject_parts) if (description := normalize_photo_description(part))),
             '',
         )
-        return ImageCandidate(
+        candidate = ImageCandidate(
             provider=self.provider_name, asset_id=str(pageid), asset_key=f"wikimedia:{pageid}",
             image_url=image_url, source_page_url=source_page, canonical_source=canonical,
             identity_aliases=aliases, creator_name=artist, license_name=license_name,
@@ -362,3 +414,8 @@ class WikimediaProvider(ImageSearchProvider):
             subject_text=subject_text,
             photo_description=photo_description,
         )
+        if license_name == 'cc-by':
+            flickr_url = _flickr_source_url(metadata, artist_name)
+            if flickr_url:
+                candidate.metadata['flickr_source_url'] = flickr_url
+        return candidate

@@ -184,6 +184,36 @@ class VisionPublishingTests(unittest.TestCase):
                 else:
                     generation.assert_not_called()
 
+    def test_commons_flickr_credit_falls_through_to_the_next_stock_photo(self) -> None:
+        '''Use both V2 routes to publish the first representable credit as featured media.'''
+        original = 'https://www.flickr.com/photos/justanothercreativesoul/52687909661/'
+        for route, score in (('strict', 0.95), ('rescue', 0.65)):
+            with self.subTest(route=route):
+                restricted = attribution_fixtures.wikimedia(
+                    page_id=122799670, title='Bitcoin Cryptocurrency Laws & Regulations',
+                    credit='https://www.flickr.com/photos/159941386@N03/52342836423/',
+                    description='Credit us by linking to www.bybit.com',
+                )
+                eligible = attribution_fixtures.wikimedia(
+                    page_id=128701877, title='Holding Bitcoin cryptocurrency coin', artist='Satheesh Sankaran',
+                    credit=f'<a href="{original}">{original}</a>',
+                    description='Holding Bitcoin cryptocurrency coin in hand. Stock photography by Satheesh Sankaran',
+                )
+                restricted.metadata['fixture_score'] = score + 0.01
+                eligible.metadata['fixture_score'] = score
+                meta, google, wp, generation, downloads, events = self.publish_fixture(
+                    [(restricted, 'red'), (eligible, 'green')], article=rescue_fixtures.ARTICLE, mode='shadow',
+                )
+                self.assertEqual(downloads.calls, [restricted.usable_url, eligible.usable_url])
+                self.assertEqual(meta['asset_key'], 'wikimedia:128701877')
+                self.assertEqual(bool(meta.get('strict_stock_selected')), route == 'strict')
+                self.assertEqual(bool(meta.get('emergency_stock_rescue')), route == 'rescue')
+                self.assertIn(original, wp.call_args_list[1].kwargs['json']['caption'])
+                self.assertEqual(wp.call_args.kwargs['json']['featured_media'], 701)
+                self.assertEqual(events, ['media', 'media/701', 'posts'])
+                google.assert_not_called()
+                generation.assert_not_called()
+
     def test_commons_public_attribution_preflight_prevents_calls_and_upload(self):
         item = attribution_fixtures.wikimedia(notice="Please credit via https://credit.example/path.")
         item.metadata["fixture_score"] = item.provider_threshold - 0.01
