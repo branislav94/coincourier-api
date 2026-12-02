@@ -61,11 +61,29 @@ version and required notices. A typical visible result is:
 
 The caption string itself contains the human-readable creator, supplied title,
 provider label, exact license name/version and crop indicator, plus required
-plain-text notices. It requires no HTML interpretation. It contains no tags,
-`href`/`rel` attributes, raw HTTP URLs, raw audit field labels or internal identity
-keys. Only exact `Own work` or duplicate creator/title boilerplate is omitted.
+plain-text notices. It requires no HTML interpretation. Tags, HTML attributes,
+audit field labels and internal identity keys stay out of the caption. Source and
+license URLs go in the attachment description. The limited Flickr case below also
+shows the original photo URL in the caption. Only exact `Own work` or duplicate
+creator/title boilerplate is omitted.
 CC BY custom credit that cannot be represented completely in this compact text
 fails closed; a required additional credit URI is not silently discarded.
+
+For a Wikimedia CC BY file, the caption can end with **Flickr:** and one
+copyable HTTPS photo URL. The Commons `Credit` must consist of that URL, either
+as plain text or as a single link whose label and destination match. The URL must
+also appear in the full provider credit. The description must repeat the work
+title. A byline naming the same artist may follow it, with one short scene
+detail such as “in hand” or “on a desk” before the byline. Additional
+attribution instructions, markup, other links and unrecognized descriptions
+keep the file ineligible through this path. The complete caption, including the
+URL, must fit the existing 512-character limit.
+
+In the December DEV sample this admits Commons photos `128701877` and
+`128702274`. Photo `92021811` asks for an active Quote Catalog link and
+`122799670` requests a Bybit link in its image description. Both continue
+through the existing fallback. A plain-text caption cannot promise a clickable
+third-party credit.
 
 The full provider original remains in `provider_attribution_text`. Full
 `credit_text` and `attribution_text` retain that original plus the existing CC BY

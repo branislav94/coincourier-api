@@ -5,8 +5,9 @@ import html
 from html.parser import HTMLParser
 import unittest
 from unittest.mock import Mock, patch
+from urllib.parse import quote
 
-from image_search.models import DownloadedImage
+from image_search.models import DownloadedImage, ImageCandidate
 from image_search.providers.openverse import OpenverseProvider
 from image_search.providers.wikimedia import WikimediaProvider
 from image_search.reuse import record_image_usage
@@ -38,20 +39,26 @@ class Caption(HTMLParser):
         return " ".join(self.text_parts)
 
 
-def wikimedia(version="2.0", *, notice="", credit="Own work"):
+def wikimedia(
+    version: str = '2.0', *, notice: str = '', credit: str = 'Own work',
+    page_id: int = 11, title: str = TITLE, description: str = TITLE,
+    artist: str = '<a href="https://creator.example/paul">Paul Williamson</a>',
+) -> ImageCandidate:
+    '''Normalize a Commons API record with fixture transport and image dimensions.'''
+    filename = quote(title.replace(' ', '_'), safe='()') + '.jpg'
     values = {
-        "Artist": '<a href="https://creator.example/paul">Paul Williamson</a>',
-        "Credit": credit, "Attribution": notice, "ObjectName": TITLE,
-        "ImageDescription": "Solana blockchain illustration", "LicenseShortName": f"CC BY {version}",
+        'Artist': artist, 'Credit': credit, 'Attribution': notice, 'ObjectName': title,
+        'ImageDescription': description, 'LicenseShortName': f'CC BY {version}',
         "LicenseUrl": f"https://creativecommons.org/licenses/by/{version}/", "UsageTerms": f"CC BY {version}",
         "Copyrighted": "True", "AttributionRequired": "true",
     }
     item = WikimediaProvider(enabled=False).normalize_candidate({
-        "pageid": 11, "ns": 6, "title": f"File:{TITLE}.jpg",
+        'pageid': page_id, 'ns': 6, 'title': f'File:{title}.jpg',
         "imageinfo": [{
-            "canonicaltitle": f"File:{TITLE}.jpg", "width": 1600, "height": 900, "size": 1000,
-            "mime": "image/jpeg", "url": "https://upload.wikimedia.org/wikipedia/commons/a/ab/Solana_blockchain_illustration.jpg",
-            "descriptionurl": SOURCE, "descriptionshorturl": "https://commons.wikimedia.org/?curid=11",
+            'canonicaltitle': f'File:{title}.jpg', 'width': 1600, 'height': 900, 'size': 1000,
+            'mime': 'image/jpeg', 'url': f'https://upload.wikimedia.org/wikipedia/commons/a/ab/{filename}',
+            'descriptionurl': f'https://commons.wikimedia.org/wiki/File:{filename}',
+            'descriptionshorturl': f'https://commons.wikimedia.org/?curid={page_id}',
             "extmetadata": {key: {"value": value} for key, value in values.items()},
         }],
     }, "solana blockchain", 0)
@@ -109,6 +116,45 @@ class PublicAttributionTests(unittest.TestCase):
         (_media_id, _result), payload, _upload = self.upload(prepared(wikimedia()))
         self.assert_plain_caption(payload["caption"])
 
+    def test_december_commons_flickr_credits_in_wordpress_upload(self) -> None:
+        '''Replay the four DEV credits, including link instructions from ImageDescription.'''
+        cases = (
+            (128701877, 'Holding Bitcoin cryptocurrency coin', 'Satheesh Sankaran',
+             'justanothercreativesoul/52687909661', '',
+             'Holding Bitcoin cryptocurrency coin in hand. Stock photography by Satheesh Sankaran', True),
+            (128702274, 'Bitcoin on Laptop Keyboard', 'Satheesh Sankaran',
+             'justanothercreativesoul/52687474922', '', 'Bitcoin on Laptop Keyboard', True),
+            (122799670, 'Bitcoin Cryptocurrency Laws & Regulations', 'edwinchuen',
+             '159941386@N03/52342836423', '',
+             'You can use this image as long as you credit us by linking to www.bybit.com', False),
+            (92021811, 'Bitcoin and cryptocurrency (38688311185)', 'Stock Catalog',
+             'stockcatalog/38688311185', 'Bitcoin and cryptocurrency',
+             'Credit <a href="http://www.quotecatalog.com">Quote Catalog</a> with an active link required.', False),
+        )
+        for page_id, title, artist, path, label, description, accepted in cases:
+            with self.subTest(page_id=page_id):
+                url = f'https://www.flickr.com/photos/{path}/'
+                credit = f'<a href="{url}">{label or url}</a>'
+                item = wikimedia(page_id=page_id, title=title, artist=artist, credit=credit, description=description)
+                (media_id, result), payload, upload = self.upload(prepared(item))
+                if not accepted:
+                    self.assertIsNone(media_id)
+                    self.assertEqual(result['featured_image_rejected_reason'], 'attribution_missing')
+                    upload.assert_not_called()
+                    continue
+                self.assertEqual(media_id, 77)
+                upload.assert_called_once()
+                caption = payload['caption']
+                self.assertEqual(caption.count(url), 1)
+                self.assert_plain_caption(caption.replace(url, ''))
+                for component in (title, artist, 'Wikimedia Commons', 'CC BY 2.0', 'Cropped'):
+                    self.assertIn(component, caption)
+                self.assertEqual(result['provider_attribution_text'], item.attribution_text)
+                self.assertEqual(result['credit_text'], item.attribution_text + CHANGE_NOTICE)
+                audit = html.unescape(payload['description'])
+                for component in (item.source_page_url, item.license_url, url, artist, CHANGE_NOTICE):
+                    self.assertIn(component, audit)
+
     def test_old_cc_by_versions_preserve_supplied_title_and_exact_license(self):
         for version in ("2.0", "2.5", "3.0", "4.0"):
             with self.subTest(version=version):
@@ -119,6 +165,66 @@ class PublicAttributionTests(unittest.TestCase):
                 self.assertIn(f"CC BY {version}", caption)
                 self.assertIn(item.license_url, html.unescape(description))
                 self.assertIn(SOURCE, html.unescape(description))
+
+    def test_flickr_credit_exception_requires_an_original_photo_and_a_simple_source_credit(self) -> None:
+        '''A custom credit, profile, second target or modified URL stays ineligible.'''
+        url = 'https://www.flickr.com/photos/archive@N03/12345678/'
+        for credit in (
+            url.replace('www.flickr.com', 'www.flickr.com.example.org'),
+            url.replace('https://', 'http://'), url.replace('/photos/', '/people/'),
+            url + '?redirect=other', url + '#credits', url + 'in/album-12/',
+            f'Museum Trust ({url})', f'{url} and https://archive.example/terms',
+            f'<a href="{url}">https://www.flickr.com/photos/other/123/</a>',
+            f'<a href="mailto:archive@example.org">{url}</a>',
+        ):
+            with self.subTest(credit=credit):
+                (media_id, info), _, upload = self.upload(prepared(wikimedia(credit=credit)))
+                self.assertIsNone(media_id)
+                self.assertEqual(info['featured_image_rejected_reason'], 'attribution_missing')
+                upload.assert_not_called()
+        for description in (TITLE, TITLE + ' on a desk. Photo by Paul Williamson.'):
+            with self.subTest(description=description):
+                (media_id, _), payload, _ = self.upload(prepared(wikimedia(credit=url, description=description)))
+                self.assertEqual(media_id, 77)
+                self.assertIn(url, payload['caption'])
+
+    def test_flickr_source_does_not_discard_an_additional_credit_condition(self) -> None:
+        '''Inspect the complete provider description before stripping markup or truncating alt text.'''
+        url = 'https://www.flickr.com/photos/archive/123/'
+        for description, notice in (
+            ('Use with an active link to our site.', ''),
+            ('Photo by a different artist.', ''),
+            ('An unrelated free-form description.', ''),
+            (TITLE + ' in hand. Stock photography by Someone Else.', ''),
+            (TITLE + ' if you pay a fee. Stock photography by Paul Williamson.', ''),
+            (TITLE + ' provided you acknowledge the museum. Stock photography by Paul Williamson.', ''),
+            ('Not for commercial use.', ''),
+            ('A coin. <a href="https://example.org/credits">Museum</a>', ''),
+            ('Coin. ' + 'Detail ' * 650 + 'Credit the museum.', ''),
+            ('', ''),
+            (TITLE, f'Please link here: {url}'),
+        ):
+            with self.subTest(description=description[:40], notice=notice):
+                selected = prepared(wikimedia(credit=url, notice=notice, description=description))
+                (media_id, info), _, upload = self.upload(selected)
+                self.assertIsNone(media_id)
+                self.assertEqual(info['featured_image_rejected_reason'], 'attribution_missing')
+                upload.assert_not_called()
+
+    def test_flickr_source_must_match_full_audit_and_fit_the_visible_caption(self) -> None:
+        '''Never substitute a prefix match or truncate the original photo URL.'''
+        url = 'https://www.flickr.com/photos/archive/123/'
+        item = wikimedia(credit=url)
+        values = prepared(item)[2]
+        with self.assertRaises(media.MediaMetadataError) as caught:
+            build_public_attribution(values, item.attribution_text.replace(url, url + 'other/'))
+        self.assertEqual(caught.exception.reason, 'attribution_missing')
+        with self.assertRaises(media.MediaMetadataError) as caught:
+            build_public_attribution({**values, 'work_title': 'A' * 405}, item.attribution_text)
+        self.assertEqual(caught.exception.reason, 'attribution_too_large')
+        with self.assertRaises(media.MediaMetadataError) as caught:
+            build_public_attribution({**values, 'provider': 'openverse'}, item.attribution_text)
+        self.assertEqual(caught.exception.reason, 'attribution_missing')
 
     def test_real_structured_creator_name_does_not_display_embedded_creator_url(self):
         item = wikimedia()

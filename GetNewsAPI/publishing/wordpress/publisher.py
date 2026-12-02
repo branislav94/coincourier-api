@@ -1396,7 +1396,10 @@ def _candidate_stock_content(candidate: Any, downloaded: Any, converted: Any) ->
     }
     if candidate.provider in {"openverse", "wikimedia"}:
         metadata["work_title"] = candidate.metadata.get("work_title") or candidate.metadata.get("title") or ""
-        for field in ("creator_display_name", "credit", "attribution_notice", "attribution_authoritative", "attribution_complete"):
+        for field in (
+            'creator_display_name', 'credit', 'attribution_notice', 'attribution_authoritative',
+            'attribution_complete', 'flickr_source_url',
+        ):
             if field in candidate.metadata:
                 metadata[field] = candidate.metadata[field]
     if candidate.metadata.get("emergency_stock_rescue"):
