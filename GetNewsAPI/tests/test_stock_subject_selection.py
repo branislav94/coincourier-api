@@ -204,6 +204,41 @@ class StockSubjectSelectionTests(unittest.TestCase):
                         'context_mismatch' if conflict and route != 'legacy' else '',
                     )
 
+    def test_v2_fox_and_pylon_conflicts_require_explicit_provider_evidence(self) -> None:
+        wallet = {'title': 'Bitcoin exchange migrates cold wallets', 'lead': 'Bitcoin moved into cold storage.'}
+        market = {'title': 'Bitcoin buying power slips', 'lead': 'Some whales sold Bitcoin during the decline.'}
+        mining = {
+            'title': 'Bitcoin miners expand capacity',
+            'full_text': '<p>Miners plan to add capacity next year.</p>'
+                         '<p>They secured an electricity supply agreement with the utility.</p>',
+        }
+        metamask = {'title': 'MetaMask adds a setting to its crypto wallet'}
+        provider = PixabayProvider(enabled=False)
+        for article, tags, conflict in (
+            (wallet, 'fox, animal, canine, cold, frosty, fur', True),
+            (wallet, 'fox, cold', False),
+            (wallet, 'winter, snow', False),
+            (market, 'high voltage pylon, electricity', True),
+            (market, 'electrical transmission tower', True),
+            (market, 'pylon, power', False),
+            (market, 'electricity, technology', False),
+            (market, '', False),
+            (mining, 'high voltage pylon, electricity', False),
+            ({'title': 'Bitcoin miners fund new transmission towers'}, 'high voltage pylon, electricity', False),
+            (metamask, 'MetaMask fox logo, canine silhouette', False),
+            ({'title': 'Crypto nonprofit funds an arctic fox habitat'}, 'fox, animal, fur', False),
+        ):
+            candidate = provider.normalize_candidate(
+                pixabay_hit(20136, tags), 'fox animal high voltage pylon electricity', 0,
+            )
+            assert candidate is not None
+            for route in ('strict', 'rescue', 'legacy'):
+                with self.subTest(article=article['title'], tags=tags, route=route):
+                    self.assertEqual(
+                        subject_rejection_reason(candidate, article, mode='enforce', route=route, correlation='fixture'),
+                        'context_mismatch' if conflict and route != 'legacy' else '',
+                    )
+
     def test_strict_subject_rejection_blocks_a_known_alias_before_download(self) -> None:
         article = {'title': 'XRP price falls', 'full_text': '<p>XRP futures liquidations rose.</p>'}
         pexels = PexelsProvider(enabled=False, threshold=0.0)

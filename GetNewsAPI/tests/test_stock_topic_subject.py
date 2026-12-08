@@ -55,6 +55,28 @@ FIREBLOCKS = {
         'on mainnet.</p>'
     ),
 }
+COLD_WALLETS = {
+    **rescue_fixtures.WP_FIXTURE, 'id': 10540,
+    'title': 'Binance Relocates Bitcoin to New Cold Wallets After Quantum Warnings',
+    'seo_focus': 'Binance Bitcoin quantum migration', 'hashtags': 'Bitcoin, Binance, cold wallets',
+    'seo_meta': 'Binance reorganized its cold wallet storage after quantum computing warnings.',
+    'news_url': 'https://coincourier.io/binance-bitcoin-migration-quantum-security/',
+    'full_text': (
+        '<p>Binance completed a large-scale reorganization of its <a href="/category/bitcoin/">Bitcoin</a> '
+        'cold-storage infrastructure over the weekend of December 6–7, 2026.</p>'
+    ),
+}
+BITCOIN_PRICE = {
+    **rescue_fixtures.WP_FIXTURE, 'id': 10532,
+    'title': 'Bitcoin Remains Below $50,000 as Whale Selling Claim Emerges',
+    'seo_focus': 'Bitcoin below $50,000', 'hashtags': 'Bitcoin, market prices, whales',
+    'seo_meta': 'Bitcoin stayed below $50,000 amid reports of large-wallet selling.',
+    'news_url': 'https://coincourier.io/bitcoin-below-50000-whale-selling-claim/',
+    'full_text': (
+        '<p><a href="/category/bitcoin/">Bitcoin</a> remained below $50,000 on December 8, 2026, '
+        'after a sharp decline earlier in the month and a reported reduction in holdings among large wallets.</p>'
+    ),
+}
 HAND_ASSET = 'wikimedia:128701877'
 VEGETABLE_ASSET = 'pixabay:4354598'
 KEYBOARD_ASSET = 'wikimedia:128702274'
@@ -111,6 +133,24 @@ def vegetables_hit() -> dict[str, Any]:
         'pageURL': 'https://pixabay.com/photos/market-vegetables-eggplant-services-4354598/',
         'user': 'JaHo',
     }
+
+
+def recent_topic_mismatches() -> tuple[tuple[dict[str, Any], dict[str, Any], str, str], ...]:
+    '''Rebuild unavailable search responses from the public asset tags and observed WordPress credits.'''
+    fox = {
+        **pixabay_hit(1850186, 'fox, animal, canine, cold, frosty, fur'),
+        'pageURL': 'https://pixabay.com/photos/fox-animal-canine-cold-frosty-fur-1850186/',
+        'user': 'Pexels',
+    }
+    pylon = {
+        **pixabay_hit(1610912, 'high voltage pylon, electricity, power pole, power line'),
+        'pageURL': 'https://pixabay.com/photos/high-voltage-pylon-electricity-1610912/',
+        'user': 'pixel2013',
+    }
+    return (
+        (COLD_WALLETS, fox, 'wildlife_fox', 'fox'),
+        (BITCOIN_PRICE, pylon, 'power_transmission', 'high voltage pylon'),
+    )
 
 
 def commons_provider(
@@ -371,3 +411,107 @@ class StockTopicSubjectTests(unittest.TestCase):
         self.assertEqual(result.media_details['alt_text'], 'market')
         self.assertFalse(any('[IMG-SUBJECT]' in line for line in result.logs))
         result.generation.assert_not_called()
+
+    def test_10540_and_10532_off_and_shadow_preserve_both_v2_routes(self) -> None:
+        for article, hit, image_subject, alt in recent_topic_mismatches():
+            asset = f'pixabay:{hit["id"]}'
+            credit = f'Image by {hit["user"]} on Pixabay: {hit["pageURL"]}'
+            # Route-specific fixture scores do not represent historical provider telemetry.
+            for route, score in (('strict', 0.85), ('rescue', 0.52)):
+                with self.subTest(post=article['id'], route=route):
+                    results = {}
+                    searches = {}
+                    for mode in ('off', 'shadow'):
+                        provider, client = pixabay_provider(hit)
+                        result = self.fixture.publish_fixture(
+                            article, providers=(provider,), observed_scores={asset: score}, mode=mode,
+                        )
+                        results[mode] = result
+                        searches[mode] = client.calls
+                        self.assertEqual(result.metadata['asset_key'], asset)
+                        self.assertEqual(result.metadata['strict_stock_selected'], route == 'strict')
+                        self.assertEqual(result.metadata['emergency_selected'], route == 'rescue')
+                        self.assertEqual(result.metadata['score'], score)
+                        self.assertEqual(result.metadata['threshold'], 0.78)
+                        self.assertEqual(result.downloads, [(asset, hit['largeImageURL'])])
+                        self.assertEqual(result.media_details, {
+                            'alt_text': alt, 'caption': credit, 'description': credit,
+                        })
+                    self.assertEqual(len(searches['off']), 3)
+                    self.assertEqual(searches['off'], searches['shadow'])
+                    self.assert_publication_parity(results['off'], results['shadow'])
+                    self.assertFalse(any('[IMG-SUBJECT]' in line for line in results['off'].logs))
+                    self.assert_subject_log(
+                        results['shadow'], article, asset=asset, route=route, mode='shadow',
+                        decision='would_reject', image_subject=image_subject,
+                    )
+
+    def test_10540_and_10532_enforce_skips_both_deliveries_then_uses_stock_or_fallback(self) -> None:
+        next_photo = pexels_photo(110540, 'Bitcoin coins beside a cryptocurrency hardware wallet')
+        next_asset = 'pexels:110540'
+        for article, hit, image_subject, _ in recent_topic_mismatches():
+            asset = f'pixabay:{hit["id"]}'
+            alternate = {
+                **hit, 'tags': '', 'largeImageURL': hit['largeImageURL'].replace('.jpg', '-alternate.jpg'),
+            }
+            for route, score, next_score in (('strict', 0.85, 0.81), ('rescue', 0.52, 0.46)):
+                for next_available in (True, False):
+                    with self.subTest(post=article['id'], route=route, next_available=next_available):
+                        pixabay, pixabay_search = pixabay_provider(hit, next_hits=(alternate,))
+                        pexels, pexels_search = pexels_provider(*((next_photo,) if next_available else ()))
+                        result = self.fixture.publish_fixture(
+                            article, providers=(pixabay, pexels),
+                            observed_scores={asset: score, next_asset: next_score}, generated=True,
+                        )
+                        self.assertEqual(len(pixabay_search.calls), 3)
+                        self.assertEqual(
+                            [query for _, query in pixabay_search.calls],
+                            [query for _, query in pexels_search.calls],
+                        )
+                        self.assert_subject_log(
+                            result, article, asset=asset, route=route, mode='enforce',
+                            decision='reject', image_subject=image_subject,
+                        )
+                        if next_available:
+                            self.assertEqual(result.metadata['asset_key'], next_asset)
+                            self.assertEqual(result.metadata['strict_stock_selected'], route == 'strict')
+                            self.assertEqual(result.metadata['emergency_selected'], route == 'rescue')
+                            self.assertEqual(result.downloads, [(next_asset, next_photo['src']['large2x'])])
+                            self.assertEqual(result.media_details['alt_text'], next_photo['alt'])
+                            result.generation.assert_not_called()
+                        else:
+                            self.assertEqual(result.metadata['provider'], 'grok')
+                            self.assertEqual(result.downloads, [])
+                            result.generation.assert_called_once_with(
+                                'grok', article['title'], article['hashtags'], fallback_used=False,
+                            )
+
+    def test_metamask_logo_and_mining_electricity_images_remain_eligible(self) -> None:
+        _, pylon, _, pylon_alt = recent_topic_mismatches()[1]
+        logo = {
+            **pixabay_hit(110541, 'MetaMask fox logo on a wallet screen, fox, animal'),
+            'pageURL': 'https://pixabay.com/photos/metamask-fox-logo-110541/',
+        }
+        cases = (
+            ({
+                **COLD_WALLETS, 'id': 9704, 'title': 'MetaMask updates Bitcoin wallet safeguards',
+                'full_text': '<p>MetaMask changed its Bitcoin wallet safeguards for asset transfers.</p>',
+            }, logo, 'MetaMask fox logo on a wallet screen'),
+            ({
+                **BITCOIN_PRICE, 'id': 9705, 'title': 'New high-voltage power lines will supply a Bitcoin mining site',
+                'full_text': '<p>The utility plans to supply the Bitcoin mine with electricity through new power lines.</p>',
+            }, pylon, pylon_alt),
+        )
+        for article, hit, alt in cases:
+            asset = f'pixabay:{hit["id"]}'
+            for route, score in (('strict', 0.85), ('rescue', 0.52)):
+                with self.subTest(title=article['title'], route=route):
+                    provider, _ = pixabay_provider(hit)
+                    result = self.fixture.publish_fixture(article, providers=(provider,), observed_scores={asset: score})
+                    self.assertEqual(result.metadata['asset_key'], asset)
+                    self.assertEqual(result.metadata['strict_stock_selected'], route == 'strict')
+                    self.assertEqual(result.metadata['emergency_selected'], route == 'rescue')
+                    self.assertEqual(result.downloads, [(asset, hit['largeImageURL'])])
+                    self.assertEqual(result.media_details['alt_text'], alt)
+                    self.assertFalse(any('[IMG-SUBJECT]' in line for line in result.logs))
+                    result.generation.assert_not_called()
