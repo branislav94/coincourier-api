@@ -205,9 +205,10 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                 fallback_enabled=False,
             ))
             if require_relevance is not None:
-                stack.enter_context(patch.object(
-                    emergency, 'IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', require_relevance,
-                ))
+                for module in (selection, emergency):
+                    stack.enter_context(patch.object(
+                        module, 'IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', require_relevance,
+                    ))
             for name, value in {
                 'IMAGE_GENERATION_ON_PROVIDER_ERROR': allow_generation_on_provider_error,
                 'STOCK_IMAGE_VISION_MODE': 'off', 'PUBLISH_DAILY_HARD_CAP_ENABLED': False,
@@ -349,7 +350,8 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
         self.assertEqual(result.metadata['emergency_attempts'], 1)
         result.generation.assert_not_called()
 
-    def test_irrelevant_image_downloaded_in_strict_is_not_reused_by_rescue(self) -> None:
+    def test_irrelevant_recent_image_is_never_downloaded_with_relevance_enabled(self) -> None:
+        '''Even a high provider score cannot consume a download on the known bird photo.'''
         incident = INCIDENTS[0]
         article = incident.article()
         hit = incident.hit()
@@ -361,8 +363,9 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
             )
             for relevance in (False, True)
         )
+        self.assertEqual(off.downloads, [(incident.asset, hit['largeImageURL'])])
+        self.assertEqual(enabled.downloads, [])
         for result in (off, enabled):
-            self.assertEqual(result.downloads, [(incident.asset, hit['largeImageURL'])])
             self.assertEqual(result.metadata['emergency_download_attempts'], 0)
             self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
 
@@ -407,26 +410,81 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                     self.assertNotIn('featured_media', result.post_payload)
                     self.assertTrue(result.metadata['final_image_failure'])
 
-    def test_strict_success_preserves_the_existing_path_and_payload(self) -> None:
+    def test_high_scoring_bird_loses_to_a_relevant_stock_photo_before_generation(self) -> None:
+        '''Use the same WordPress publication path and credit the selected photo.'''
         incident = INCIDENTS[0]
         hit = incident.hit()
-        results = [
-            self.publish_fixture(
-                incident.article(), hits=(hit,), scores={incident.asset: 0.90}, require_relevance=value,
-            )
-            for value in (False, True)
-        ]
-        off, enabled = results
-        for result in results:
-            self.assertTrue(result.metadata['strict_stock_selected'])
-            self.assertFalse(result.metadata['emergency_stock_rescue_attempted'])
-            self.assertEqual(result.metadata['asset_key'], incident.asset)
-            self.assertEqual(result.downloads, [(incident.asset, hit['largeImageURL'])])
-            self.assertFalse(any('reason=relevance_' in line for line in result.logs))
-            result.generation.assert_not_called()
-        self.assertEqual(off.queries, enabled.queries)
-        self.assertEqual(off.media_details, enabled.media_details)
-        self.assertEqual(off.post_payload, enabled.post_payload)
+        coin = pixabay_hit(14105012, 'Bitcoin coin, cryptocurrency')
+        for enabled, expected in ((False, hit), (True, coin)):
+            with self.subTest(enabled=enabled):
+                result = self.publish_fixture(
+                    incident.article(), hits=(hit, coin), scores={incident.asset: 0.99, 'pixabay:14105012': 0.80},
+                    require_relevance=enabled,
+                )
+                expected_asset = f'pixabay:{expected["id"]}'
+                self.assertTrue(result.metadata['strict_stock_selected'])
+                self.assertFalse(result.metadata['emergency_stock_rescue_attempted'])
+                self.assertEqual(result.metadata['asset_key'], expected_asset)
+                self.assertEqual(result.downloads, [(expected_asset, expected['largeImageURL'])])
+                self.assertEqual(result.media_details['alt_text'], 'Bitcoin coin' if enabled else 'bird')
+                credit = f'Image by {expected["user"]} on Pixabay: {expected["pageURL"]}'
+                self.assertEqual(result.media_details['caption'], credit)
+                self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
+                result.generation.assert_not_called()
+
+    def test_direct_asset_beats_higher_scoring_cross_provider_thematic_image_at_each_stage(self) -> None:
+        '''Prefer the named asset within strict selection and within the same rescue reuse tier.'''
+        article = identity_review_article(11401, 'XRP exchange updates its reserves', 'The company disclosed its XRP reserves.')
+        bitcoin = pexels_photo(11402, 'A hand holding a gold Bitcoin coin')
+        xrp = pixabay_hit(11403, 'XRP coin, cryptocurrency')
+        for strict, btc_score, xrp_score in ((True, 0.99, 0.80), (False, 0.68, 0.48)):
+            with self.subTest(strict=strict):
+                result = self.publish_fixture(
+                    article, photos=(bitcoin,), hits=(xrp,), scores={'pexels:11402': btc_score, 'pixabay:11403': xrp_score},
+                )
+                self.assertEqual(result.metadata['strict_stock_selected'], strict)
+                self.assertEqual(result.metadata['emergency_selected'], not strict)
+                self.assertEqual(result.metadata['asset_key'], 'pixabay:11403')
+                self.assertEqual(result.metadata['stock_relevance'], 'direct')
+                self.assertEqual(result.downloads, [('pixabay:11403', xrp['largeImageURL'])])
+                self.assertEqual(result.media_details['alt_text'], 'XRP coin')
+                self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
+                result.generation.assert_not_called()
+
+    def test_bitcoin_illustration_for_xrp_beats_wrong_data_and_generic_high_scoring_photos(self) -> None:
+        '''Never spend a download or generation on the absence of an exact coin illustration.'''
+        article = identity_review_article(11410, 'XRP drops in a market selloff', 'XRP fell below its weekly low.')
+        wrong = pexels_photo(11411, 'Bitcoin trading screen with a BTC/USDT price chart')
+        incidental = pexels_photo(11412, 'Pigeon perched on a fence. Tags: blockchain, crypto')
+        generic = pexels_photo(11413, 'Several people sitting at a table in an office')
+        neutral = pexels_photo(11414, 'A gold Bitcoin coin beside a laptop')
+        for score in (0.80, 0.45):
+            with self.subTest(score=score):
+                result = self.publish_fixture(
+                    article, photos=(wrong, incidental, generic, neutral),
+                    scores={'pexels:11411': 0.99, 'pexels:11412': 0.98, 'pexels:11413': 0.97, 'pexels:11414': score},
+                )
+                self.assertEqual(result.metadata['strict_stock_selected'], score >= 0.72)
+                self.assertEqual(result.metadata['asset_key'], 'pexels:11414')
+                self.assertEqual(result.metadata['stock_relevance'], 'thematic')
+                self.assertTrue(any('image_terminal' in line and 'stock_relevance=thematic' in line for line in result.logs))
+                self.assertEqual(result.downloads, [('pexels:11414', neutral['src']['large2x'])])
+                self.assertEqual(result.media_details['alt_text'], neutral['alt'])
+                self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
+                result.generation.assert_not_called()
+
+    def test_noncrypto_story_keeps_existing_strict_selection_despite_unrelated_crypto_tags(self) -> None:
+        '''A crypto tag inherited from the site cannot turn every article into a crypto story.'''
+        article = identity_review_article(
+            11420, 'Museum opens a coastal photography exhibit', 'The exhibit features local maritime history.',
+        )
+        article['hashtags'] = '#Bitcoin'
+        coast = pexels_photo(11421, 'Fishing boats moored alongside a stone quay')
+        result = self.publish_fixture(article, photos=(coast,), scores={'pexels:11421': 0.90})
+        self.assertTrue(result.metadata['strict_stock_selected'])
+        self.assertEqual(result.downloads, [('pexels:11421', coast['src']['large2x'])])
+        self.assertEqual(result.media_details['alt_text'], coast['alt'])
+        result.generation.assert_not_called()
 
     def test_real_subject_examples_rescue_without_generating_an_image(self) -> None:
         purchase, selloff = INCIDENTS[1].article(), INCIDENTS[3].article()
