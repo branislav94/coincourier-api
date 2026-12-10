@@ -22,7 +22,6 @@ if str(PROJECT_DIR) not in sys.path:
 from image_search import emergency, selection
 from image_search.downloader import ImageDownloader
 from image_search.models import DownloadedImage, ImageCandidate
-from image_search.provider import ImageSearchProvider
 from image_search.providers.pexels import PexelsProvider
 from image_search.providers.pixabay import PixabayProvider
 from image_search.subject_policy import article_correlation_id
@@ -82,24 +81,21 @@ class RescueWatercraftSubjectTests(unittest.TestCase):
         self, article: dict[str, Any], *,
         hits: tuple[dict[str, Any], ...] = (), next_hits: tuple[dict[str, Any], ...] = (),
         photos: tuple[dict[str, Any], ...] = (), mode: str = 'enforce',
-        generated: bool = False, providers: tuple[ImageSearchProvider, ...] | None = None,
-        observed_scores: dict[str, float] | None = None,
+        generated: bool = False,
     ) -> PublishedFixture:
         '''Run real adapters, rescue, crop, and article publication with mocked I/O.'''
         pixabay_client = FixtureResponses('hits', hits, next_items=next_hits)
         pexels_client = FixtureResponses('photos', photos)
-        if providers is None:
-            providers = (
-                PexelsProvider(client=pexels_client, api_key='fixture', enabled=True, threshold=0.72),
-                PixabayProvider(client=pixabay_client, api_key='fixture', enabled=True, threshold=0.78),
-            )
-        scores = SCORES if observed_scores is None else observed_scores
+        providers = [
+            PexelsProvider(client=pexels_client, api_key='fixture', enabled=True, threshold=0.72),
+            PixabayProvider(client=pixabay_client, api_key='fixture', enabled=True, threshold=0.78),
+        ]
         downloads: list[tuple[str, str]] = []
         stock_score = selection.score_candidate
 
         def score(candidate: ImageCandidate, current: dict[str, Any]) -> ImageCandidate:
             candidate = stock_score(candidate, current)
-            candidate.final_score = scores[candidate.asset_key]
+            candidate.final_score = SCORES[candidate.asset_key]
             return candidate
 
         def download(_downloader: ImageDownloader, candidate: ImageCandidate) -> DownloadedImage:
