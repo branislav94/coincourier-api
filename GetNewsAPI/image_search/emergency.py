@@ -11,6 +11,7 @@ from urllib.parse import urlsplit
 from config import (
     IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED,
     IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT,
+    IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE,
     IMAGE_MIN_HEIGHT,
     IMAGE_MIN_WIDTH,
     STOCK_IMAGE_SUBJECT_MODE,
@@ -29,7 +30,8 @@ from .reuse import (
 from .scoring import rank_candidates
 from .context import context_rejection_reason, image_article_context
 from .subject import subject_article_lead
-from .subject_policy import rejected_subject_assets, subject_rejection_reason
+from .subject_policy import _log_identifier, rejected_subject_assets, subject_rejection_reason
+from .rescue_relevance import rescue_relevance_reason
 
 
 logger = logging.getLogger(__name__)
@@ -163,7 +165,7 @@ def create_rescue_context(
 ) -> StockRescueContext:
     """Check every observed candidate independently of its relevance score."""
     retained_context = image_article_context(article_context or {})
-    if STOCK_IMAGE_SUBJECT_MODE != 'off':
+    if STOCK_IMAGE_SUBJECT_MODE != 'off' or IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE:
         lead = subject_article_lead(article_context or {})
         if lead:
             retained_context['lead'] = lead
@@ -381,6 +383,16 @@ def rescue_images(
         if reason:
             hard_fail_transport(context, candidate, reason)
             continue
+        if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE:
+            reason = rescue_relevance_reason(candidate, context.article_context)
+            if reason:
+                hard_fail_group(context, candidate, reason)
+                logger.info(
+                    "[IMG-RESCUE] excluded article=%s provider=%s asset_id=%s reason=%s",
+                    context.article_correlation_id, _log_identifier(candidate.provider),
+                    _log_identifier(candidate.asset_id or candidate.asset_key), reason,
+                )
+                continue
         context.processed_transports.add(key)
         context.candidate_attempts += 1
         original_reason = ",".join(entry.soft_reasons) or "strict_unattempted"
