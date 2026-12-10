@@ -11,12 +11,17 @@ from .subject import _assets, _visible_text, subject_article_headline, subject_a
 
 
 _CREDIT = re.compile(
-    r"©|\b(?:(?:photo(?:graph(?:y)?)?|image|illustration) (?:by|courtesy of)\b|"
+    r"©|\b(?:courtesy of\b|(?:photo(?:graph(?:y)?)?|image|illustration) by\b|"
     r"(?:credit|attribution|artist|photographer|creator|copyright|source)\s*:)",
     re.I,
 )
 _NAME_PAIR = re.compile(r"(?=\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b)")
-_COMPOUND_NAME = re.compile(r"\b[A-Z][a-z]+(?:[A-Z][a-z]+)+\b")
+_NAME_WORD = re.compile(r"\b[A-Z][A-Za-z]+\b")
+_LOCATION_MENTION = re.compile(
+    r"\b(?i:in|near|outside|around|at) (?:(?i:the) )?[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+)*\b",
+)
+_DEPICTION = r"(?:emblem|headshot|logo|portrait|seal|signage)"
+_NAMED_SCENE = r"(?:addressing|building|headquarters|offices?|posing|speaking)"
 _NON_NAME_WORDS = GENERIC_CONCEPTS | STRONG_CRYPTO_CONTEXT | SUPPORTING_CONTEXT | MARKET_TERMS | {
     "about", "amid", "below", "buy", "buying", "chart", "cold", "drop", "drops", "farmers", "for",
     "from", "graph", "hardware", "market", "markets", "of", "photo", "post", "price", "purchase",
@@ -45,15 +50,21 @@ _WALLET_STORY = re.compile(r"\b(?:hardware wallets?|cold wallets?|cold[ -]storag
 
 
 def _shares_named_subject(story: str, description: str) -> bool:
-    for first, second in _NAME_PAIR.findall(story):
-        if first.lower() in _NON_NAME_WORDS or second.lower() in _NON_NAME_WORDS:
+    story = _LOCATION_MENTION.sub(" ", story)
+    names = set(_NAME_WORD.findall(story))
+    names.update(f"{first} {second}" for first, second in _NAME_PAIR.findall(story))
+    for name in names:
+        if any(word.lower() in _NON_NAME_WORDS for word in name.split()):
             continue
-        if re.search(rf"\b{re.escape(first)}\s+{re.escape(second)}\b", description, re.I):
+        entity = rf"\b{re.escape(name)}\b"
+        if re.search(
+            rf"\b{_DEPICTION} of (?:the )?{entity}"
+            rf"|{entity}(?:['’]s)? {_DEPICTION}\b"
+            rf"|(?:^|[,;]\s*)(?:the )?{entity}(?:['’]s)? {_NAMED_SCENE}\b",
+            description, re.I,
+        ):
             return True
-    return any(
-        re.search(rf"\b{re.escape(name)}\b", description, re.I)
-        for name in _COMPOUND_NAME.findall(story)
-    )
+    return False
 
 
 def rescue_relevance_reason(candidate: ImageCandidate, article: dict[str, Any]) -> str:
@@ -65,8 +76,9 @@ def rescue_relevance_reason(candidate: ImageCandidate, article: dict[str, Any]) 
     if not re.search(r"\w", description):
         return "relevance_no_description"
 
-    story = f"{subject_article_headline(article)} {subject_article_lead(article)}"
-    if _assets(story) & _assets(description) or _shares_named_subject(story, description):
+    headline, lead = subject_article_headline(article), subject_article_lead(article)
+    story = f"{headline} {lead}"
+    if _assets(story) & _assets(description) or _shares_named_subject(f"{headline}. {lead}", description):
         return ""
     if _TRADING_CHART.search(description) and _MARKET_EVENT.search(story):
         return ""

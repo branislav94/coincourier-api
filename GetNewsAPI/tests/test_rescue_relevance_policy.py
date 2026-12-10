@@ -57,6 +57,29 @@ class RescueRelevanceEvidenceTests(unittest.TestCase):
                 self.assertEqual(rescue_relevance_reason(row, {"title": title, "full_text": lead}), "")
 
 
+    def test_named_subject_needs_a_depiction_instead_of_a_location_or_credit(self):
+        row = candidate("pixabay", asset_id="named-subject")
+        for title, lead, description, expected in (
+            ("Coinbase updates Bitcoin custody", "Coinbase issued its statement in San Francisco.",
+             "A curlew wading at the edge of a pond in San Francisco", "relevance_no_subject_match"),
+            ("Coinbase updates Bitcoin custody in San Francisco", "",
+             "Official seal of San Francisco on a wall.", "relevance_no_subject_match"),
+            ("Binance changes cold wallets", "The exchange reorganized its cold storage.",
+             "Binance logo on the entrance to its offices.", ""),
+            ("SEC revisits crypto custody", "The regulator proposed changes to its custody guidance.",
+             "Official seal of the SEC on the wall of its headquarters.", ""),
+            ("SEC revisits crypto custody", "", "A curlew on a pond near the SEC headquarters.",
+             "relevance_no_subject_match"),
+            ("Binance changes cold wallets", "", "A curlew at a pond. Photo by Binance Logo.",
+             "relevance_no_subject_match"),
+            ("SEC revisits crypto custody", "", "A curlew at a pond. Courtesy of the SEC Seal Archive.",
+             "relevance_no_subject_match"),
+        ):
+            with self.subTest(title=title, description=description):
+                row.subject_text = description
+                self.assertEqual(rescue_relevance_reason(row, {"title": title, "lead": lead}), expected)
+
+
 class RescueRelevanceBudgetTests(unittest.TestCase):
     def strict_search(self, items, loader, *, local_usage=()):
         with (

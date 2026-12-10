@@ -114,6 +114,15 @@ MEDIA_ID = 701
 GOOD_ASSET = 'pexels:14105000'
 
 
+def identity_review_article(post_id: int, title: str, lead: str) -> dict[str, Any]:
+    '''Keep the review's visible article subjects in reproducible, unsyndicated fixtures.'''
+    return {
+        **publishing_fixtures.WP_FIXTURE, 'id': post_id, 'title': title,
+        'seo_focus': title, 'seo_meta': lead, 'full_text': f'<p>{lead}</p>',
+        'news_url': f'https://news.example.org/rescue-identity-{post_id}',
+    }
+
+
 class CropDownloads:
     '''Give the actual hero crop generated JPEGs and record delivery attempts.'''
 
@@ -154,6 +163,7 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
         require_relevance: bool | None = True, require_featured: bool = True,
         failed_provider: bool = False, allow_generation_on_provider_error: bool = False,
         generated: bool = False, local_usage: list[dict[str, Any]] | None = None,
+        attachment_id: int = MEDIA_ID,
     ) -> PublicationReplay:
         '''Run the existing V2 publisher fixture with real provider-shaped candidates and WordPress JSON.'''
         pixabay_client = FixtureResponses('hits', hits, next_items=(alternate,) if alternate is not None else ())
@@ -178,11 +188,11 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
 
         def wordpress_post(url: str, **kwargs: Any) -> Mock:
             endpoint = url.rpartition('/wp-json/wp/v2/')[2]
-            self.assertIn(endpoint, {'media', f'media/{MEDIA_ID}', 'posts'})
+            self.assertIn(endpoint, {'media', f'media/{attachment_id}', 'posts'})
             self.assertNotIn(endpoint, responses)
             responses[endpoint] = kwargs.get('json', {})
             reply = Mock(status_code=201)
-            reply.json.return_value = {'id': article['id'] if endpoint == 'posts' else MEDIA_ID}
+            reply.json.return_value = {'id': article['id'] if endpoint == 'posts' else attachment_id}
             return reply
 
         generation_results = {'grok': (fixture_jpeg('red'), 'fixture.jpg', {'provider': 'grok'})} if generated else {}
@@ -232,7 +242,7 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
         self.assertEqual(responses['posts'].get('featured_media'), media_id)
         vision.assert_not_called()
         if media_id is not None:
-            self.assertEqual(media_id, MEDIA_ID)
+            self.assertEqual(media_id, attachment_id)
             usage.assert_called_once_with(metadata, article['id'], article['title'])
         else:
             self.assertEqual(set(responses), {'posts'})
@@ -242,15 +252,17 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
             'pexels': [query for _, query in pexels_client.calls],
         }
         return PublicationReplay(
-            metadata, responses.get(f'media/{MEDIA_ID}', {}), responses['posts'], queries,
+            metadata, responses.get(f'media/{attachment_id}', {}), responses['posts'], queries,
             downloads.calls, route.generate, route.results[0], trace.output,
         )
 
 
-    def assert_relevance_skip(self, result: PublicationReplay, article: dict[str, Any], asset_id: int, reason: str) -> None:
+    def assert_relevance_skip(
+        self, result: PublicationReplay, article: dict[str, Any], asset_id: int, reason: str, *, provider: str = 'pixabay',
+    ) -> None:
         article_id = article_correlation_id(article)
         self.assertTrue(any(
-            f'[IMG-RESCUE] excluded article={article_id} provider=pixabay asset_id={asset_id} reason={reason}' in line
+            f'[IMG-RESCUE] excluded article={article_id} provider={provider} asset_id={asset_id} reason={reason}' in line
             for line in result.logs
         ), result.logs)
 
@@ -455,3 +467,101 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                 self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
                 self.assertFalse(any('reason=relevance_' in line for line in result.logs))
                 result.generation.assert_not_called()
+
+
+
+    def test_location_match_does_not_qualify_a_curlew_for_coinbase_custody(self) -> None:
+        article = identity_review_article(
+            11201, 'Coinbase Expands Bitcoin Custody in San Francisco',
+            'Coinbase expanded its Bitcoin custody service in San Francisco for institutional clients.',
+        )
+        curlew = pexels_photo(11201, 'A curlew wading at the edge of a pond in San Francisco')
+        wallet = pexels_photo(11204, 'Bitcoin coins and a hardware wallet')
+        scores = {'pexels:11201': 0.25, 'pexels:11204': 0.20}
+        off = self.publish_fixture(
+            article, photos=(curlew, wallet), scores=scores, require_relevance=False, attachment_id=71201,
+        )
+        enabled = self.publish_fixture(article, photos=(curlew, wallet), scores=scores, attachment_id=71204)
+        self.assertEqual(off.queries, enabled.queries)
+        self.assertEqual(off.downloads, [('pexels:11201', curlew['src']['large2x'])])
+        self.assertEqual(off.metadata['asset_key'], 'pexels:11201')
+        self.assertEqual(off.media_details['alt_text'], curlew['alt'])
+        self.assertEqual(off.post_payload['featured_media'], 71201)
+
+        self.assert_relevance_skip(enabled, article, 11201, 'relevance_no_subject_match', provider='pexels')
+        self.assertEqual(enabled.downloads, [('pexels:11204', wallet['src']['large2x'])])
+        self.assertEqual(enabled.metadata['asset_key'], 'pexels:11204')
+        self.assertEqual(enabled.media_details['alt_text'], wallet['alt'])
+        self.assertEqual(enabled.post_payload['featured_media'], 71204)
+        for result in (off, enabled):
+            self.assertTrue(result.metadata['emergency_selected'])
+            self.assertEqual(result.metadata['emergency_download_attempts'], 1)
+            result.generation.assert_not_called()
+
+    def test_specific_binance_logo_and_sec_seal_keep_the_wordpress_media_and_credit(self) -> None:
+        cases = (
+            (
+                11202, 'Binance Relocates Bitcoin to New Cold Wallets',
+                'Binance moved Bitcoin to new cold wallets as part of a cold-storage reorganization.',
+                'Binance logo on the entrance to its offices.',
+            ),
+            (
+                11203, 'SEC Reviews Crypto Custody Rules',
+                'The U.S. Securities and Exchange Commission (SEC) is reviewing crypto custody rules.',
+                'Official seal of the SEC on the wall of its headquarters.',
+            ),
+        )
+        for asset_id, title, lead, alt in cases:
+            with self.subTest(title=title):
+                article = identity_review_article(asset_id, title, lead)
+                photo = pexels_photo(asset_id, alt)
+                asset = f'pexels:{asset_id}'
+                attachment_id = 60000 + asset_id
+                off, enabled = (
+                    self.publish_fixture(
+                        article, photos=(photo,), scores={asset: 0.25},
+                        require_relevance=relevance, attachment_id=attachment_id,
+                    )
+                    for relevance in (False, True)
+                )
+                self.assertTrue(enabled.metadata['emergency_selected'])
+                self.assertEqual(enabled.metadata['asset_key'], asset)
+                self.assertEqual(enabled.downloads, [(asset, photo['src']['large2x'])])
+                self.assertEqual(off.downloads, enabled.downloads)
+                self.assertEqual(off.queries, enabled.queries)
+                self.assertFalse(any('reason=relevance_' in line for line in enabled.logs))
+                credit = f'Photo by Fixture Contributor on Pexels: {photo["url"]}'
+                self.assertEqual(enabled.media_details, {'alt_text': alt, 'caption': credit, 'description': credit})
+                self.assertEqual(off.media_details, enabled.media_details)
+                self.assertEqual(enabled.post_payload['featured_media'], attachment_id)
+                self.assertEqual(off.post_payload, enabled.post_payload)
+                off.generation.assert_not_called()
+                enabled.generation.assert_not_called()
+
+    def test_binance_and_sec_stock_credits_alone_cannot_qualify_a_photo(self) -> None:
+        for asset_id, party, title, lead in (
+            (
+                11205, 'Binance', 'Binance Relocates Bitcoin to New Cold Wallets',
+                'Binance moved Bitcoin to new cold wallets as part of a cold-storage reorganization.',
+            ),
+            (
+                11206, 'SEC', 'SEC Reviews Crypto Custody Rules',
+                'The U.S. Securities and Exchange Commission (SEC) is reviewing crypto custody rules.',
+            ),
+        ):
+            with self.subTest(party=party):
+                article = identity_review_article(asset_id, title, lead)
+                photo = {
+                    **pexels_photo(asset_id, f'Bird wading in a pond. Credit: {party}.'),
+                    'photographer': party, 'url': f'https://www.pexels.com/photo/{party.lower()}-credit-{asset_id}/',
+                }
+                result = self.publish_fixture(
+                    article, photos=(photo,), scores={f'pexels:{asset_id}': 0.25},
+                    attachment_id=60000 + asset_id, generated=True,
+                )
+                self.assert_relevance_skip(result, article, asset_id, 'relevance_no_subject_match', provider='pexels')
+                self.assertEqual(result.downloads, [])
+                self.assertEqual(result.metadata['provider'], 'grok')
+                self.assertEqual(result.media_details, {'alt_text': title})
+                self.assertEqual(result.post_payload['featured_media'], 60000 + asset_id)
+                result.generation.assert_called_once_with('grok', title, article['hashtags'], fallback_used=False)
