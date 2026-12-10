@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import Callable, Iterable
 
 from config import (
+    IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE,
     IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED,
     IMAGE_GENERATION_ON_PROVIDER_ERROR,
     IMAGE_GLOBAL_CANDIDATE_LIMIT,
@@ -38,7 +39,9 @@ from .reuse import (
 )
 from .scoring import rank_candidates, score_candidate
 from .context import context_rejection_reason
+from .rescue_relevance import rescue_relevance_match
 from .subject_policy import article_correlation_id, rejected_subject_assets
+from .topic_relevance import crypto_story
 
 
 logger = logging.getLogger(__name__)
@@ -244,6 +247,11 @@ def search_images(
     rejection_counts: Counter[str] = Counter()
     ordered: list[ImageCandidate] = []
     observed = [candidate for name in provider_names for candidate in collected.get(name, [])]
+    # Scores include query and provenance metadata. For crypto stories, confirm
+    # what each photo depicts before a high score can send it to WordPress.
+    matches = {
+        id(candidate): rescue_relevance_match(candidate, article) for candidate in observed
+    } if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE and crypto_story(article) else {}
     subject_rejected = rejected_subject_assets(
         observed, article, mode=STOCK_IMAGE_SUBJECT_MODE, route='strict', correlation=correlation,
     )
@@ -274,20 +282,27 @@ def search_images(
                     dimensions_valid, dimensions_reason = _known_dimensions_are_valid(candidate)
                     if not dimensions_valid:
                         reason = dimensions_reason
+                match = matches.get(id(candidate))
+                if not reason and match and match not in ('direct', 'thematic'):
+                    reason = match
             if reason:
                 _reject(candidate, reason, rejection_counts, provider_stats, correlation)
                 continue
             accepted.append(candidate)
-        # Provider precedence is stronger than any cross-provider score difference.
         ordered.extend(rank_candidates(accepted))
 
+    # Prefer a direct depiction over a general illustration. Within each
+    # class preserve existing provider precedence, scores and tie breaks.
+    thematic_ids = {key for key, match in matches.items() if match == 'thematic'}
+    if thematic_ids:
+        ordered.sort(key=lambda candidate: id(candidate) in thematic_ids)
     groups = _group_ranked_candidates(ordered, observed)
     image_downloader = downloader or ImageDownloader()
     rescue_context = create_rescue_context(
         observed,
         provider_precedence=provider_names, downloader=image_downloader, license_policy=policy,
         local_usage=local_entries, recent_wp_usage=wp_entries, article_correlation_id=correlation,
-        article_context=article,
+        article_context=article, thematic_ids=thematic_ids,
     )
     attempt_plan: list[tuple[int, ImageCandidate]] = []
     for group_index, group in enumerate(groups):
@@ -367,6 +382,8 @@ def search_images(
             hard_fail_group(rescue_context, candidate, "duplicate_content")
             blocked_groups[group_index] = "duplicate_content"
             continue
+        if id(candidate) in matches:
+            candidate.metadata['stock_relevance'] = matches[id(candidate)]
         if post_download_validator is not None:
             try:
                 download_accepted, validation_reason = validation_outcome(post_download_validator(candidate, downloaded))

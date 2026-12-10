@@ -2,18 +2,35 @@
 
 ## Emergency stock phase
 
-V2 hybrid/stock image routing first performs the existing strict stock search.
-Provider precedence, scores, thresholds, dimensions, license allowlist, queries
-and the 20-day reuse policy are unchanged. A separate emergency phase runs only
-when strict selection cannot supply usable featured media. V1 and explicit
-source-only/generated-only routing retain their existing behavior.
+V2 hybrid/stock routing first searches for fresh stock at the configured
+provider thresholds. If strict selection cannot supply usable featured media,
+the publisher tries stock already collected by search. V1 and explicit
+source-only/generated-only routes retain their existing behavior.
 
 ```dotenv
 IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED=true
+IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE=true
 IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT=10
 ```
 
-The phase uses full candidates already observed during strict search, never logs
+With these settings, a crypto story can use either a direct depiction or a
+recognizable crypto illustration. The headline and opening text establish the
+story topic. The provider's description establishes what the image depicts.
+For example, an XRP price story can use a neutral Bitcoin coin. A Bitcoin
+price chart could misrepresent XRP trading and a photo of a curlew on a fence
+has no connection to the story. Neither qualifies. Credits, search queries
+and a photographer's URL cannot establish a match.
+
+The relevance flag defaults to false. When enabled, it checks above-threshold
+V2 stock for crypto stories as well as emergency stock, including when the
+separate subject checker runs in shadow. Within strict selection, direct
+matches take priority over general illustrations. The original provider
+ordering applies within each class. The existing subject enforcement mode can
+reserve a different coin for rescue. Other stories retain their existing
+strict selection. An image with missing or inaccurate provider metadata
+can still be missed or misclassified. No external vision call was added.
+
+The emergency phase uses full candidates already observed during strict search, never logs
 or a new provider search. Every candidate independently passes all legal,
 attribution, public/provider-specific URL, metadata, MIME, size, dimensions and
 orientation checks, even if strict relevance scoring rejected it before those
@@ -43,7 +60,9 @@ separate emergency attempt budget. Existing URL-wide failure exclusions prevent
 a failed URL from returning through another provider, while a different valid
 delivery of the same asset remains eligible.
 
-Within each tier, raw final score sorts descending, followed by configured
+Within each tier, eligible direct matches come before thematic illustrations
+when the relevance flag is enabled for a crypto story. For candidates in the
+same class, raw final score sorts descending, followed by configured
 provider precedence and the existing deterministic candidate tie-break fields.
 The original score, threshold, source, license, attribution and rejection reasons
 are retained. Emergency selection is marked separately; it is not ordinary
@@ -56,12 +75,14 @@ conversion or attribution-persistence failures permanently exclude that exact
 delivery from rescue. Another valid delivery of the same identity can remain
 eligible. Known failed URLs are not retried through another provider in rescue.
 
-The separate limit bounds emergency candidate download/conversion-validation
-attempts. Previously validated downloaded bytes can be reused without another
-network download. Actual downloads still use the common downloader, retry policy,
-byte inspection, SHA/difference hashes and existing crop/resize validation. Newly
-discovered content-history matches belong to the last tier. Each attempted
-delivery is logged; bounded failures advance to the next safe candidate.
+The emergency attempt limit bounds stock downloads. When a download matches
+recent content, rescue can defer it to try a fresh candidate. After the limit
+is reached, rescue may finish validating the cached bytes of deliveries it
+already charged and deferred. Each can be finished once, with affirmative
+relevance, byte, crop, enabled vision and WordPress attribution checks still
+in effect. No new search or stock download can run in this step. A zero limit
+disables these attempts. Fresh candidates and existing reuse tiers retain
+their priority while download attempts remain.
 
 The publisher validates upload and required attribution inside candidate
 selection. An attribution update failure can therefore advance to another stock
@@ -73,6 +94,13 @@ The image terminal record includes strict selection, rescue availability,
 download attempts, selected provider/original rejection, final source and final
 failure. Strict provider summaries remain separate from rescue counters. No
 response bodies, article bodies, credentials or image bytes are logged.
+
+For a DEV rollout, count one `[IMG-V2] image_terminal` per article.
+Compare `final_image_source` and failures with the prior run, inspect
+published photos tagged `stock_relevance=thematic`, and check
+`emergency_cached_finishes` for completions after the attempt cap. These
+counts describe completed article routes. Paid provider retries have separate
+accounting.
 
 Local fixture verification reproduces Pexels below-threshold safe candidates,
 Pixabay image HTTP 429 failures, Openverse edge denial and no usable Wikimedia

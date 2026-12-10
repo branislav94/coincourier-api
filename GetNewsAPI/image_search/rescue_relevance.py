@@ -7,14 +7,12 @@ from typing import Any
 from .context import GENERIC_CONCEPTS, STRONG_CRYPTO_CONTEXT, SUPPORTING_CONTEXT
 from .models import ImageCandidate
 from .queries import MARKET_TERMS
-from .subject import _assets, _visible_text, subject_article_headline, subject_article_lead
-
-
-_CREDIT = re.compile(
-    r"©|\b(?:courtesy of\b|(?:photo(?:graph(?:y)?)?|image|illustration) by\b|"
-    r"(?:credit|attribution|artist|photographer|creator|copyright|source)\s*:)",
-    re.I,
+from .subject import depicts_wild_bird, subject_article_headline, subject_article_lead
+from .topic_relevance import (
+    crypto_image_match, crypto_story, depicts_primary_asset, descriptive_text, misleading_asset_chart,
 )
+
+
 _NAME_PAIR = re.compile(r"(?=\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b)")
 _NAME_WORD = re.compile(r"\b[A-Z][A-Za-z]+\b")
 _LOCATION_MENTION = re.compile(
@@ -28,12 +26,23 @@ _NON_NAME_WORDS = GENERIC_CONCEPTS | STRONG_CRYPTO_CONTEXT | SUPPORTING_CONTEXT 
     "quantum", "selloff", "signature", "storage", "support", "the", "trading", "wallet", "warnings",
 }
 _TRADING_CHART = re.compile(r"\b(?:candlestick|financial|price|stock|trading|market) (?:charts?|graphs?)\b", re.I)
+# An unlabeled market chart can illustrate several markets. Any additional
+# instrument, company or commodity name needs its own article-side evidence.
+_GENERIC_CHART_WORDS = frozenset(
+    'a an the of on and with in at showing displayed display screen screens monitor laptop '
+    'red green blue black white lines candles candlestick candlesticks bars price stock market '
+    'financial trading chart charts graph graphs generic unlabeled screenshot digital'.split()
+)
 _MARKET_EVENT = re.compile(
     r"\b(?:sell[ -]?offs?|liquidations?|trading (?:volume|activity)|"
     r"prices? (?:falls?|drops?|rises?|declines?|rebounds?|steadies)|(?:stocks?|shares?) (?:fall|drop|rise)s?)\b"
     r"|\b(?:fell|falls?|drop(?:ped|s)?|declines?|declined|rose|rises?|traded|trades?) "
     r"(?:by |to |below |above |near )?\$\s*\d",
     re.I,
+)
+_MARKET_ANALYSIS = re.compile(
+    r'\b(?:price (?:outlooks?|forecasts?|targets?|predictions?|analysis)|technical analysis|'
+    r'(?:trading|market) (?:outlooks?|forecasts?|analysis|trends?))\b', re.I,
 )
 _GRID_STRUCTURE = re.compile(
     r"\b(?:power (?:grids?|lines?)|(?:electric(?:al)?|power|transmission) towers?|transmission pylons?|substations?)\b",
@@ -67,27 +76,43 @@ def _shares_named_subject(story: str, description: str) -> bool:
     return False
 
 
-def rescue_relevance_reason(candidate: ImageCandidate, article: dict[str, Any]) -> str:
-    """Return a bounded skip reason when provider text supplies no visual connection."""
-    description = _CREDIT.split(_visible_text(candidate.subject_text, limit=1200), maxsplit=1)[0]
-    creator = _visible_text(candidate.creator_name, limit=200)
-    if creator:
-        description = re.sub(rf"(?<!\w){re.escape(creator)}(?!\w)", " ", description, flags=re.I)
-    if not re.search(r"\w", description):
-        return "relevance_no_description"
+def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -> str:
+    '''Classify provider evidence as direct, thematic, or a bounded rejection reason.'''
+    description = descriptive_text(candidate.subject_text, creator_name=candidate.creator_name)
+    if not re.search(r'\w', description):
+        return 'relevance_no_description'
 
     headline, lead = subject_article_headline(article), subject_article_lead(article)
-    story = f"{headline} {lead}"
-    if _assets(story) & _assets(description) or _shares_named_subject(f"{headline}. {lead}", description):
-        return ""
-    if _TRADING_CHART.search(description) and _MARKET_EVENT.search(story):
-        return ""
+    story = f'{headline} {lead}'
+    if misleading_asset_chart(article, description) or (
+        crypto_story(article) and depicts_wild_bird(description) and not depicts_wild_bird(story)
+    ):
+        return 'relevance_no_subject_match'
+
+    topic_match = crypto_image_match(article, description)
+    if topic_match and depicts_primary_asset(article, description):
+        return 'direct'
+    if _shares_named_subject(f'{headline}. {lead}', description):
+        return 'direct'
+    generic_chart = _TRADING_CHART.search(description) and (
+        set(re.findall(r'[\w]+', description.lower())) <= _GENERIC_CHART_WORDS
+    )
+    if generic_chart and (
+        _MARKET_EVENT.search(story) or (crypto_story(article) and _MARKET_ANALYSIS.search(story))
+    ):
+        return 'direct'
     if _MINING.search(story) and _ELECTRICITY.search(story) and (
         _GRID_STRUCTURE.search(description) or (_PYLON.search(description) and _ELECTRICITY.search(description))
     ):
-        return ""
+        return 'direct'
     if _FARMERS_MARKET.search(story) and _FARMERS_MARKET.search(description):
-        return ""
+        return 'direct'
     if _WALLET_STORY.search(story) and _WALLET_DEVICE.search(description):
-        return ""
-    return "relevance_no_subject_match"
+        return 'direct'
+    return 'thematic' if topic_match else 'relevance_no_subject_match'
+
+
+def rescue_relevance_reason(candidate: ImageCandidate, article: dict[str, Any]) -> str:
+    '''Return an empty reason for either kind of usable illustration.'''
+    match = rescue_relevance_match(candidate, article)
+    return '' if match in {'direct', 'thematic'} else match

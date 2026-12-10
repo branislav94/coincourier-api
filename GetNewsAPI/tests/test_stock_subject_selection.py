@@ -327,7 +327,8 @@ class StockSubjectSelectionTests(unittest.TestCase):
                 self.assertEqual(context.candidate_groups[id(described)], context.candidate_groups[id(sparse)])
                 self.assertEqual([entry.candidate for entry in context.entries], expected)
 
-    def test_audit_mismatches_are_hard_rejections_in_both_routes(self) -> None:
+    def test_audit_mismatches_remain_blocked_except_for_thematic_coin_illustrations_in_rescue(self) -> None:
+        '''Keep off-topic scenes and wrong-asset data out while retaining illustrative stock.'''
         for example in MISMATCHES:
             asset_id = example.wordpress_id + 10000
             for provider_name, fixture in (
@@ -341,15 +342,20 @@ class StockSubjectSelectionTests(unittest.TestCase):
                     with subject_mode('enforce'), self.assertLogs(level='INFO') as logs:
                         strict = select(article, providers, downloads)
                         rescued = emergency.rescue_images(strict, enabled=True)
+                    thematic = example.wordpress_id == 8588
                     self.assertIsNone(strict.candidate)
-                    self.assertIsNone(rescued.candidate)
-                    self.assertEqual(downloads.calls, [])
+                    if thematic:
+                        self.assertEqual(rescued.candidate.asset_key, f'{provider_name}:{asset_id}')
+                        self.assertEqual(downloads.calls, [f'{provider_name}:{asset_id}'])
+                    else:
+                        self.assertIsNone(rescued.candidate)
+                        self.assertEqual(downloads.calls, [])
+                        self.assertEqual(strict.rescue_context.entries, [])
                     self.assertEqual(strict.rejection_counts, {'context_mismatch': 1})
                     self.assertEqual(strict.provider_stats[provider_name]['normalized'], 1)
-                    self.assertEqual(strict.rescue_context.entries, [])
                     self.assertTrue(rescued.emergency_summary['emergency_completed'])
                     reason = 'asset_mismatch' if example.wordpress_id in {8588, 8615, 8659} else 'unrelated_subject'
-                    for route in ('strict', 'rescue'):
+                    for route in (('strict',) if thematic else ('strict', 'rescue')):
                         self.assertTrue(any(
                             '[IMG-SUBJECT]' in line and f'article={strict.article_correlation_id}' in line
                             and f'provider={provider_name} asset_id={asset_id} route={route}' in line
@@ -361,6 +367,44 @@ class StockSubjectSelectionTests(unittest.TestCase):
                     with subject_mode('off'):
                         baseline = select(article, providers, downloads)
                     self.assertEqual(baseline.candidate.asset_key, f'{provider_name}:{asset_id}')
+
+    def test_bird_cannot_bypass_enforcement_but_a_bitcoin_coin_can_illustrate_an_altcoin(self) -> None:
+        '''Verify route ordering and actual stock downloads under the recommended settings.'''
+        article = {'title': 'XRP exchange updates wallet security', 'lead': 'The exchange moved XRP reserves.'}
+        bird = pexels_photo(21201, 'A bird standing on a fence. Tags: crypto, Bitcoin')
+        bitcoin = pexels_photo(21202, 'A gold Bitcoin coin beside a laptop')
+        exact = pexels_photo(21203, 'Silver XRP cryptocurrency coin')
+        for include_exact in (True, False):
+            with (
+                self.subTest(include_exact=include_exact), subject_mode('enforce'),
+                patch.object(emergency, 'IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True),
+            ):
+                providers, _ = providers_for(photos=[bird, bitcoin, exact] if include_exact else [bird, bitcoin])
+                downloads = FixtureDownloads()
+                strict = select(article, providers, downloads)
+                result = emergency.rescue_images(strict, enabled=True, limit=1)
+                expected = 'pexels:21203' if include_exact else 'pexels:21202'
+                self.assertEqual(strict.candidate is not None, include_exact)
+                self.assertEqual(result.candidate.asset_key, expected)
+                self.assertEqual(downloads.calls, [expected])
+
+    def test_literal_bird_evidence_preserves_matching_stories_and_brand_symbols(self) -> None:
+        '''Only reject a bird photo when it conflicts with the primary story.'''
+        provider = PexelsProvider(enabled=False)
+        for title, description, reject in (
+            ('Blockchain protocol adds a wallet', 'Curlew wading in a pond', True),
+            ('Cardano staking rewards rise', 'A robin perched on a fence', True),
+            ('Crypto exchange changes its bird mascot', 'Bird perched on a fence', True),
+            ('Blockchain protocol adds a wallet', 'The protocol bird logo on a screen', False),
+            ('Bitcoin tracks migratory bird sightings', 'A bird perched on a fence', False),
+            ('Bitcoin mine opens in Arizona', 'A bird’s-eye view of a Bitcoin mining facility', False),
+        ):
+            row = provider.normalize_candidate(pexels_photo(21204, description), 'crypto', 0)
+            assert row is not None
+            with self.subTest(title=title, description=description):
+                self.assertEqual(subject_rejection_reason(
+                    row, {'title': title}, mode='enforce', route='strict', correlation='fixture',
+                ), 'context_mismatch' if reject else '')
 
     def test_rescue_rechecks_a_mismatch_in_the_observed_pool(self) -> None:
         example = MISMATCHES[-2]
