@@ -1,0 +1,128 @@
+"""Offline coverage for evidence and attempt accounting in emergency rescue."""
+from __future__ import annotations
+
+import unittest
+from unittest.mock import Mock, patch
+
+from image_search.emergency import rescue_images
+from image_search.rescue_relevance import rescue_relevance_reason
+from image_search.selection import search_images
+from GetNewsAPI.tests.test_emergency_stock_rescue import StaticDownloader, StaticProvider, candidate, image
+
+
+class RescueRelevanceEvidenceTests(unittest.TestCase):
+    def test_provider_description_needs_a_specific_visual_connection(self):
+        row = candidate("pixabay", asset_id="fixture")
+        row.query = "Bitcoin cryptocurrency"
+        row.creator_name = "Federal Reserve"
+        row.attribution_text = "Bitcoin coin credited to Federal Reserve"
+        row.photo_description = "Bitcoin coin"
+        cases = (
+            ("Treasury company buys 500 BTC", "", "relevance_no_description"),
+            ("Treasury company buys 500 BTC", "buy, market, apples", "relevance_no_subject_match"),
+            ("Bitcoin drops amid a selloff", "drop, splash, water", "relevance_no_subject_match"),
+            ("Bitcoin cold wallet update", "fox, cold, wildlife", "relevance_no_subject_match"),
+            ("Bitcoin quantum concerns", "wormhole, galaxy, quantum", "relevance_no_subject_match"),
+            ("Bitcoin Quantum Warnings", "space illustration, quantum warnings", "relevance_no_subject_match"),
+            ("Bitcoin sells off", "wildlife https://photos.example/?subject=bitcoin", "relevance_no_subject_match"),
+            ("Federal Reserve releases its statement", "bird photo by Federal Reserve", "relevance_no_subject_match"),
+            ("Bitcoin reserves expanded", "A red fox. Photograph by Bitcoin Studio.", "relevance_no_subject_match"),
+            ("Strategy Inc. buys 500 BTC", "Water on a window. Source: Strategy Inc.", "relevance_no_subject_match"),
+            ("CoinShares publishes its Bitcoin report", "CoinShares office building", ""),
+            ("Federal Reserve releases its statement", "Federal Reserve", "relevance_no_description"),
+            ("Treasury company buys 500 BTC", "A gold Bitcoin coin", ""),
+            ("Bitcoin falls in a selloff", "Candlestick trading chart", ""),
+            ("Bitcoin drops below $50,000", "Financial graph", ""),
+            ("Bitcoin network reports a $50,000 grant", "Financial graph", "relevance_no_subject_match"),
+            ("Bitcoin changes its cold wallets", "Hardware wallet", ""),
+            ("Officials open a farmers’ market", "apples, farmer's market, buy", ""),
+        )
+        for title, description, expected in cases:
+            with self.subTest(title=title, description=description):
+                row.subject_text = description
+                self.assertEqual(rescue_relevance_reason(row, {"title": title}), expected)
+
+        for title, lead, description in (
+            ("Washington issues a statement", "The Federal Reserve released its report.",
+             "Federal Reserve building in Washington"),
+            ("Mine to expand its operations", "<p>Bitcoin miners secured a new electricity supply.</p>",
+             "high voltage pylon, electricity"),
+            ("Bitcoin mining and the local electricity grid", "", "Transmission pylons"),
+            ("Executive explains the latest score", "Jamie Dimon discussed the forecasts.",
+             "Jamie Dimon speaking at a podium"),
+        ):
+            with self.subTest(lead=lead, description=description):
+                row.creator_name = "Fixture Photographer"
+                row.subject_text = description
+                self.assertEqual(rescue_relevance_reason(row, {"title": title, "full_text": lead}), "")
+
+
+class RescueRelevanceBudgetTests(unittest.TestCase):
+    def strict_search(self, items, loader, *, local_usage=()):
+        with (
+            patch("image_search.selection.score_candidate", side_effect=lambda item, _: item),
+            patch("image_search.emergency.STOCK_IMAGE_SUBJECT_MODE", "off"),
+        ):
+            return search_images(
+                {"id": "policy-test", "title": "Treasury update", "lead": "The company acquired 500 BTC."},
+                providers=[StaticProvider("pixabay", items)], downloader=loader,
+                local_usage=list(local_usage), recent_wp_usage=[],
+            )
+
+    def test_unrelated_strict_bytes_cannot_be_rescued_from_cache(self):
+        unrelated = candidate("pixabay", "cached-bird", score=.90)
+        unrelated.subject_text = "curlew, bird, wildlife"
+        downloaded = image(b"cached-bird")
+        loader = StaticDownloader({unrelated.usable_url: downloaded})
+        validator = Mock(return_value=True)
+        with patch("image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE", True):
+            strict = self.strict_search([unrelated], loader, local_usage=[
+                {"content_sha256": downloaded.content_sha256},
+            ])
+            self.assertIsNone(strict.candidate)
+            self.assertIs(strict.rescue_context.entries[0].downloaded, downloaded)
+            result = rescue_images(strict, post_download_validator=validator, limit=1)
+        self.assertIsNone(result.candidate)
+        self.assertIsNone(strict.rescue_context.entries[0].downloaded)
+        self.assertEqual(loader.calls, [(unrelated.provider, unrelated.usable_url)])
+        self.assertEqual(result.emergency_summary["emergency_attempts"], 0)
+        self.assertEqual(result.emergency_summary["emergency_download_attempts"], 0)
+        validator.assert_not_called()
+
+    def test_group_skip_preserves_budget_and_eligible_order(self):
+        unrelated = candidate("pixabay", "related-deliveries", score=.77)
+        unrelated.subject_text = "curlew, bird, wildlife"
+        alias = candidate("pixabay", "different-key", score=.76, canonical=unrelated.canonical_source)
+        alias.subject_text = "Bitcoin coin"
+        best = candidate("pixabay", "first-relevant", score=.62)
+        best.subject_text = "Bitcoin coin"
+        next_best = candidate("pixabay", "second-relevant", score=.61)
+        next_best.subject_text = best.subject_text
+        loader = StaticDownloader()
+        with patch("image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE", True):
+            strict = self.strict_search([unrelated, alias, next_best, best], loader)
+            result = rescue_images(strict, limit=1)
+        self.assertIs(result.candidate, best)
+        self.assertEqual(loader.calls, [(best.provider, best.usable_url)])
+        self.assertEqual(result.emergency_summary["emergency_attempts"], 1)
+
+    def test_deferred_relevant_image_reuses_bytes_after_irrelevant_candidate_is_skipped(self):
+        deferred = candidate("pixabay", "deferred", score=.77)
+        deferred.subject_text = "Bitcoin coin"
+        unrelated = candidate("pixabay", "other", score=.76)
+        unrelated.subject_text = "birds at sunrise"
+        downloaded = image(b"previously-used")
+        loader = StaticDownloader({deferred.usable_url: downloaded})
+        validator = Mock(return_value=True)
+        with patch("image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE", True):
+            strict = self.strict_search([deferred, unrelated], loader, local_usage=[
+                {"content_sha256": downloaded.content_sha256},
+            ])
+            with self.assertLogs("image_search.emergency", level="INFO") as logs:
+                result = rescue_images(strict, post_download_validator=validator, limit=2)
+        self.assertIs(result.candidate, deferred)
+        self.assertIn("[IMG-RESCUE] deferred", "\n".join(logs.output))
+        self.assertIn("asset_id=other reason=relevance_no_subject_match", "\n".join(logs.output))
+        self.assertEqual(loader.calls, [(deferred.provider, deferred.usable_url)])
+        self.assertEqual(result.emergency_summary["emergency_attempts"], 2)
+        validator.assert_called_once_with(deferred, downloaded)
