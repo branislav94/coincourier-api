@@ -575,11 +575,6 @@ def _openai_chat(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
     Call OpenAI Chat Completions and return the decoded JSON response.
 
-    Notes:
-        - Uses OPENAI_API_KEY for Bearer auth.
-        - Applies small defaults for 'gpt-5-mini*' models (reasoning_effort/temperature)
-          when not explicitly provided.
-
     Args:
         payload: Request payload for '/v1/chat/completions'.
 
@@ -593,11 +588,6 @@ def _openai_chat(payload: Dict[str, Any]) -> Dict[str, Any]:
     """
     url = "https://api.openai.com/v1/chat/completions"
     headers = {"Authorization": f"Bearer {OPENAI_API_KEY}"}
-
-    # if using GPT-5 in Chat Completions, set minimal effort for speed
-    if payload.get("model", "").startswith("gpt-5-mini"):
-        payload.setdefault("reasoning_effort", "low")
-        payload.setdefault("temperature", 0.7)
 
     r = _session.post(url, headers=headers, json=payload, timeout=60)
     r.raise_for_status()
@@ -709,13 +699,13 @@ def ai_score_batch(items: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
         })
 
     user = {
-        "instruction": "Return JSON array with objects: {url, gpt_importance, is_breaking}. No commentary.",
+        'instruction': 'Return a JSON object with an "items" array. Each item must contain url, gpt_importance and is_breaking.',
         "items": examples
     }
 
     resp = _openai_chat({
-        "model": "gpt-5-mini",
-        "temperature": 1,
+        'model': os.getenv('FETCH_SCORING_MODEL', '').strip() or 'gpt-5.6-luna',
+        'reasoning_effort': 'low',
         "response_format": {"type": "json_object"},
         "messages": [
             {"role": "system", "content": sys},

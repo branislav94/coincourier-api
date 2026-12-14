@@ -5,12 +5,78 @@ import unittest
 from unittest.mock import Mock, patch
 
 from image_search.emergency import rescue_images
-from image_search.rescue_relevance import rescue_relevance_reason
+from image_search.rescue_relevance import rescue_relevance_match, rescue_relevance_reason
+from image_search.topic_relevance import crypto_story
 from image_search.selection import search_images
 from GetNewsAPI.tests.test_emergency_stock_rescue import StaticDownloader, StaticProvider, candidate, image
 
 
 class RescueRelevanceEvidenceTests(unittest.TestCase):
+    def test_crypto_topic_uses_the_headline_or_opening_news_facts(self) -> None:
+        '''An actual crypto story qualifies independently of SEO and category fields.'''
+        for title, lead, expected in (
+            ('Preprint models quantum key recovery', 'Researchers evaluated Ethereum transactions.', True),
+            ('Solana validators vote on a network upgrade', '', True),
+            ('Solana network upgrade goes live', '', True),
+            ('New protocol goes live', 'The developers launched their stablecoin on Friday.', True),
+            ('City approves a higher budget', 'The proposal funded local roads.', False),
+            ('Mara Quinn dies at 85', 'Quinn was an early Bitcoin investor.', False),
+            ('Stocks climb after inflation report', 'Bond yields fell as well.', False),
+        ):
+            article = {'title': title, 'lead': lead, 'category': 'crypto', 'seo_focus': 'bitcoin'}
+            with self.subTest(title=title):
+                self.assertEqual(crypto_story(article), expected)
+
+    def test_visual_evidence_grades_independent_of_query_and_credit(self) -> None:
+        '''Distinguish direct matches, thematic illustrations and misleading or absent evidence.'''
+        row = candidate('pixabay', asset_id='topic')
+        row.query = 'Bitcoin cryptocurrency'
+        row.attribution_text = 'Bitcoin coin from Crypto Studio'
+        row.creator_name = 'Crypto Studio'
+        for title, description, expected in (
+            ('Ethereum project expands', 'Ethereum coins', 'direct'),
+            ('XRP price outlook', 'DOT logo on a Department of Transportation truck', 'relevance_no_subject_match'),
+            ('XRP price outlook', 'A delivery truck beside an Avalanche rescue network in the Rocky Mountains', 'relevance_no_subject_match'),
+            ('Bitcoin adoption expands', 'A Bitcoin ATM inside a convenience store', 'direct'),
+            ('XRP adoption expands', 'A Bitcoin ATM inside a convenience store', 'thematic'),
+            ('Bitcoin adoption expands', 'A smartphone showing a Bitcoin balance', 'direct'),
+            ('XRP fundraising expands', 'A cryptocurrency exchange on a mobile phone', 'thematic'),
+            ('Ethereum project expands', 'Gold Bitcoin coin', 'thematic'),
+            ('Solana validators vote on upgrade', 'A hand holding Bitcoin', 'thematic'),
+            ('Ethereum project expands', 'A pile of shiny Bitcoins', 'thematic'),
+            ('Ethereum project expands', 'Several Bitcoins on a desk', 'thematic'),
+            ('Ethereum project expands', 'A pile of assorted cryptocurrencies', 'thematic'),
+            ('Ethereum project expands', 'Close-up of a physical Bitcoin', 'thematic'),
+            ('Ethereum project expands', 'Bitcoin on a circuit board', 'thematic'),
+            ('Ethereum project expands', 'Blockchain network diagram', 'thematic'),
+            ('Ethereum project expands', 'Gold coin, Bitcoin, digital currency', 'thematic'),
+            ('Ethereum project expands', 'Cryptocurrency, blockchain, coin', 'thematic'),
+            ('Ethereum project expands', 'A bird perched on a fence. Tags: bitcoin coin', 'relevance_no_subject_match'),
+            ('Ethereum project expands', 'curlew, bitcoin coin, cryptocurrency', 'relevance_no_subject_match'),
+            ('Ethereum project expands', 'city street, bitcoin coin, market', 'relevance_no_subject_match'),
+            ('Ethereum project expands', 'A cash register. Photo by Bitcoin Studio', 'relevance_no_subject_match'),
+            ('Ethereum project expands', 'Crypto Studio', 'relevance_no_description'),
+            ('Ethereum project expands', 'A trader using a laptop', 'relevance_no_subject_match'),
+            ('Ethereum project expands', 'A logo on a delivery truck passing a Bitcoin conference', 'relevance_no_subject_match'),
+            ('Ethereum project expands', 'Grass https://example.org/crypto-coins', 'relevance_no_subject_match'),
+            ('Bank issues regional mortgage report', 'Bitcoin coin', 'relevance_no_subject_match'),
+            ('XRP long liquidations rise', 'Bitcoin/Tether trading screen with a price chart', 'relevance_no_subject_match'),
+            ('XRP Ledger activity declines', 'Bitcoin, upward arrow, cryptocurrency', 'relevance_no_subject_match'),
+            ('XRP liquidations rise amid broader Bitcoin volatility', 'BTC/USDT trading chart', 'relevance_no_subject_match'),
+            ('XRP liquidations rise amid broader Bitcoin volatility', 'A gold Bitcoin coin', 'thematic'),
+            ('XRP trades against Bitcoin', 'BTC trading chart', 'direct'),
+            ('XRP price outlook', 'Candlestick chart on a screen', 'direct'),
+            ('XRP price outlook', 'AAPL stock price chart', 'relevance_no_subject_match'),
+            ('XRP price outlook', 'Apple stock candlestick chart', 'relevance_no_subject_match'),
+            ('XRP price outlook', 'S&P 500 trading chart', 'relevance_no_subject_match'),
+            ('XRP price outlook', 'A trading chart for crude oil prices', 'relevance_no_subject_match'),
+            ('XRP price outlook', 'Ethereum price graph', 'relevance_no_subject_match'),
+            ('XRP price outlook', 'EUR/USD candlestick chart', 'relevance_no_subject_match'),
+        ):
+            with self.subTest(title=title, description=description):
+                row.subject_text = description
+                self.assertEqual(rescue_relevance_match(row, {'title': title}), expected)
+
     def test_provider_description_needs_a_specific_visual_connection(self):
         row = candidate("pixabay", asset_id="fixture")
         row.query = "Bitcoin cryptocurrency"

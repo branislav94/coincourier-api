@@ -1411,6 +1411,8 @@ def _candidate_stock_content(candidate: Any, downloaded: Any, converted: Any) ->
             original_score=candidate.final_score,
             original_threshold=candidate.provider_threshold,
         )
+    if candidate.metadata.get('stock_relevance'):
+        metadata['stock_relevance'] = candidate.metadata['stock_relevance']
     return content, f"{candidate.provider}-search-image.jpg", metadata
 
 
@@ -1470,6 +1472,7 @@ def _upload_v2_stock_route(
         "emergency_candidates_available": 0,
         "emergency_download_attempts": 0,
         "emergency_attempts": 0,
+        'emergency_cached_finishes': 0,
         "emergency_completed": False,
         "emergency_selected": False,
         "emergency_selected_provider": "",
@@ -1496,12 +1499,14 @@ def _upload_v2_stock_route(
             "emergency_stock_rescue_attempted=%s emergency_candidates_available=%s emergency_download_attempts=%s "
             "emergency_attempts=%s emergency_completed=%s "
             "emergency_selected=%s emergency_selected_provider=%s emergency_original_rejection_reason=%s "
-            "final_generation_rescue_allowed=%s final_image_source=%s final_image_failure=%s",
+            'final_generation_rescue_allowed=%s final_image_source=%s final_image_failure=%s '
+            'stock_relevance=%s emergency_cached_finishes=%s',
             correlation, reason, metadata["strict_stock_selected"], metadata["emergency_stock_rescue_attempted"],
             metadata["emergency_candidates_available"], metadata["emergency_download_attempts"],
             metadata["emergency_attempts"], metadata["emergency_completed"],
             metadata["emergency_selected"], metadata["emergency_selected_provider"], metadata["emergency_original_rejection_reason"],
             metadata["final_generation_rescue_allowed"], metadata["final_image_source"], metadata["final_image_failure"],
+            metadata.get('stock_relevance', ''), metadata['emergency_cached_finishes'],
         )
         return media_id, metadata
 

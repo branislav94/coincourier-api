@@ -101,6 +101,7 @@ class StockRescueCandidate:
     hard_reason: str = ""
     downloaded: DownloadedImage | None = None
     group_index: int = 0
+    thematic: bool = False
 
 
 @dataclass
@@ -112,6 +113,8 @@ class StockRescueContext:
     article_correlation_id: str = ""
     failed_transports: dict[tuple[str, str], str] = field(default_factory=dict)
     processed_transports: set[tuple[str, str]] = field(default_factory=set)
+    deferred_transports: set[tuple[str, str]] = field(default_factory=set)
+    cached_finishes: int = 0
     candidate_attempts: int = 0
     download_attempts: int = 0
     attempted: bool = False

@@ -31,7 +31,7 @@ from .scoring import rank_candidates
 from .context import context_rejection_reason, image_article_context
 from .subject import subject_article_lead
 from .subject_policy import _log_identifier, rejected_subject_assets, subject_rejection_reason
-from .rescue_relevance import rescue_relevance_reason
+from .rescue_relevance import rescue_relevance_match
 
 
 logger = logging.getLogger(__name__)
@@ -161,7 +161,7 @@ def create_rescue_context(
     candidates: list[ImageCandidate], *, provider_precedence: tuple[str, ...],
     downloader: ImageDownloader, license_policy: ImageLicensePolicy,
     local_usage: list[dict], recent_wp_usage: list[dict], article_correlation_id: str,
-    article_context: dict | None = None,
+    article_context: dict | None = None, thematic_ids: set[int] | None = None,
 ) -> StockRescueContext:
     """Check every observed candidate independently of its relevance score."""
     retained_context = image_article_context(article_context or {})
@@ -225,7 +225,10 @@ def create_rescue_context(
             reasons.append("score_below_threshold")
         if root in group_reuse:
             reasons.append(group_reuse[root])
-        context.entries.append(StockRescueCandidate(candidate, tuple(reasons), group_index=root))
+        context.entries.append(StockRescueCandidate(
+            candidate, tuple(reasons), group_index=root,
+            thematic=bool(thematic_ids and id(candidate) in thematic_ids),
+        ))
     return context
 
 
@@ -305,6 +308,7 @@ def emergency_summary(context: StockRescueContext | None) -> dict:
         "emergency_candidates_available": context.candidates_available if context else 0,
         "emergency_download_attempts": context.download_attempts if context else 0,
         "emergency_attempts": context.candidate_attempts if context else 0,
+        'emergency_cached_finishes': context.cached_finishes if context else 0,
         "emergency_selected": bool(context and context.selected_provider),
         "emergency_selected_provider": context.selected_provider if context else "",
         "emergency_original_rejection_reason": context.original_rejection_reason if context else "",
@@ -328,7 +332,7 @@ def _ranked_pool(context: StockRescueContext) -> list[StockRescueCandidate]:
     ranked = rank_candidates([entry.candidate for entry in eligible])
     tie_order = {id(candidate): index for index, candidate in enumerate(ranked)}
     eligible.sort(key=lambda entry: (
-        _tier(entry), -entry.candidate.final_score,
+        _tier(entry), entry.thematic, -entry.candidate.final_score,
         provider_order.get(entry.candidate.provider, len(provider_order)),
         tie_order[id(entry.candidate)],
     ))
@@ -368,7 +372,15 @@ def rescue_images(
     selected, selected_download = None, None
     while True:
         pending = _ranked_pool(context)
-        if not pending or context.candidate_attempts >= max(0, limit):
+        cached_finish = context.candidate_attempts >= limit
+        if cached_finish:
+            # Finish only attempts already charged and deferred before conversion.
+            # No new stock download or unattempted transport is eligible here.
+            pending = [
+                entry for entry in pending if entry.downloaded is not None
+                and transport_key(entry.candidate) in context.deferred_transports
+            ]
+        if not pending or limit <= 0:
             break
         entry = pending[0]
         candidate = entry.candidate
@@ -383,18 +395,23 @@ def rescue_images(
         if reason:
             hard_fail_transport(context, candidate, reason)
             continue
-        if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE:
-            reason = rescue_relevance_reason(candidate, context.article_context)
-            if reason:
-                hard_fail_group(context, candidate, reason)
+        if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE or cached_finish:
+            match = rescue_relevance_match(candidate, context.article_context)
+            if match not in ('direct', 'thematic'):
+                hard_fail_group(context, candidate, match)
                 logger.info(
                     "[IMG-RESCUE] excluded article=%s provider=%s asset_id=%s reason=%s",
                     context.article_correlation_id, _log_identifier(candidate.provider),
-                    _log_identifier(candidate.asset_id or candidate.asset_key), reason,
+                    _log_identifier(candidate.asset_id or candidate.asset_key), match,
                 )
                 continue
+            candidate.metadata['stock_relevance'] = match
         context.processed_transports.add(key)
-        context.candidate_attempts += 1
+        context.deferred_transports.discard(key)
+        if cached_finish:
+            context.cached_finishes += 1
+        else:
+            context.candidate_attempts += 1
         original_reason = ",".join(entry.soft_reasons) or "strict_unattempted"
         candidate.metadata.update(
             emergency_stock_rescue=True, emergency_original_rejection_reason=original_reason,
@@ -442,12 +459,12 @@ def rescue_images(
             context.processed_transports.discard(key)
             reranked = _ranked_pool(context)
             if reranked and reranked[0] is not entry:
+                context.deferred_transports.add(key)
                 logger.info(
                     "[IMG-RESCUE] deferred article=%s provider=%s asset_key=%s reason=%s tier=4",
                     context.article_correlation_id, candidate.provider, candidate.asset_key, reason,
                 )
-                # Cache bytes and yield to any higher-ranked rescue candidate.
-                # A later cached conversion pass remains bounded by the budget.
+                # Prefer a fresh image while another download is affordable.
                 continue
             # No candidate outranks this newly demoted item. Complete conversion
             # in this attempt, including when it is the sole item at limit=1.

@@ -87,6 +87,14 @@ _FINANCIAL_MARKET = re.compile(
 _FOX = re.compile(r'\bfox(?:es)?\b', re.I)
 _FOX_ANIMAL = re.compile(r'\b(?:animals?|canines?|wildlife|fur|mammals?|habitats?|(?:arctic|red) fox(?:es)?)\b', re.I)
 _FOX_GRAPHIC = re.compile(r'\b(?:logos?|mascots?|icons?)\b', re.I)
+_BIRD_NOUN = r'(?:birds?|curlews?|sparrows?|robins?|herons?|gulls?|eagles?|owls?|finches|finch)'
+_BIRD = re.compile(rf'\b{_BIRD_NOUN}\b', re.I)
+_BIRD_GRAPHIC = re.compile(
+    rf'\b(?:{_BIRD_NOUN} (?:logos?|emblems?|mascots?|icons?|engravings?)|'
+    rf'(?:logos?|emblems?|mascots?|icons?|engravings?) (?:of|depicting) (?:an? |the )?{_BIRD_NOUN}|'
+    rf'engraved {_BIRD_NOUN}|bird[’\']?s?[ -]eye)\b',
+    re.I,
+)
 _PYLON = re.compile(r'\bpylons?\b', re.I)
 _TRANSMISSION_TOWER = re.compile(
     r'\b(?:high[ -]voltage|transmission|power|electric(?:al|ity)?) towers?\b',
@@ -206,14 +214,20 @@ def _has_produce_market(text: str) -> bool:
     return bool(_FOOD_MARKET.search(text) or (_PRODUCE.search(text) and _MARKET_STALL.search(text)))
 
 
+def depicts_wild_bird(text: str) -> bool:
+    '''Recognize a bird description while preserving illustrations of branded bird symbols.'''
+    return bool(_BIRD.search(_BIRD_GRAPHIC.sub('', text)))
+
+
 def _v2_subject_conflict(headline: str, lead: str, image: str) -> SubjectAssessment:
     produce_market = _has_produce_market(image)
     obituary_coin = _OBITUARY_HEADLINE.search(headline) and _COIN_DEPICTION.search(image)
     wildlife_fox = _FOX.search(image) and _FOX_ANIMAL.search(image) and not _FOX_GRAPHIC.search(image)
+    wildlife_bird = depicts_wild_bird(image)
     power_transmission = (_PYLON.search(image) or _TRANSMISSION_TOWER.search(image)) and (
         _ELECTRIC_INFRASTRUCTURE.search(image)
     )
-    if not (produce_market or obituary_coin or wildlife_fox or power_transmission):
+    if not (produce_market or obituary_coin or wildlife_fox or wildlife_bird or power_transmission):
         return SubjectAssessment()
 
     first_sentence = _SENTENCE_BREAK.split(_PERSON_INITIAL.sub('', lead), maxsplit=1)[0]
@@ -221,6 +235,11 @@ def _v2_subject_conflict(headline: str, lead: str, image: str) -> SubjectAssessm
     primary_terms = set(normalize_terms(primary_text))
     primary_assets = _assets(primary_text)
     story = f'{headline} {lead}'
+    if wildlife_bird and not depicts_wild_bird(story):
+        from .topic_relevance import crypto_story
+
+        if crypto_story({'title': headline, 'lead': lead}):
+            return SubjectAssessment('unrelated_subject', _subject_label(primary_assets), 'wildlife_bird')
     if primary_assets or primary_terms & _CRYPTO_SUBJECT_TERMS:
         if wildlife_fox and not _FOX_ANIMAL.search(story):
             return SubjectAssessment('unrelated_subject', _subject_label(primary_assets), 'wildlife_fox')
@@ -247,15 +266,9 @@ def _v2_subject_conflict(headline: str, lead: str, image: str) -> SubjectAssessm
     return SubjectAssessment()
 
 
-def assess_subject(
-    article: dict[str, Any], candidate: SubjectCandidate, *, route: str = 'strict',
-) -> SubjectAssessment:
-    '''Return a rejection only when the descriptive evidence supports a conflict.'''
-    image = _visible_text(candidate.subject_text, limit=1200)
-    if not image:
-        return SubjectAssessment()
-    headline = subject_article_headline(article)
-    lead = subject_article_lead(article)
+def primary_article_assets(article: dict[str, Any]) -> set[str]:
+    '''Identify main assets, including explicit comparisons, excluding a market backdrop.'''
+    headline, lead = subject_article_headline(article), subject_article_lead(article)
     lead_sentence = _SENTENCE_BREAK.split(lead, maxsplit=1)[0]
     tickers = frozenset(normalize_terms(str(article.get('tickers') or '')))
     article_assets = _assets(headline, tickers=tickers)
@@ -270,6 +283,26 @@ def assess_subject(
         compared_assets = _assets(lead_sentence, tickers=tickers)
         if len(compared_assets) == 2 and article_assets & compared_assets:
             article_assets.update(compared_assets)
+    return article_assets
+
+
+def assess_subject(
+    article: dict[str, Any], candidate: SubjectCandidate, *, route: str = 'strict',
+) -> SubjectAssessment:
+    '''Return a rejection only when the descriptive evidence supports a conflict.'''
+    if route in ('strict', 'rescue'):
+        from .topic_relevance import descriptive_text
+
+        image = descriptive_text(candidate.subject_text, creator_name=getattr(candidate, 'creator_name', ''))
+    else:
+        image = _visible_text(candidate.subject_text, limit=1200)
+    if not image:
+        return SubjectAssessment()
+    headline = subject_article_headline(article)
+    lead = subject_article_lead(article)
+    tickers = frozenset(normalize_terms(str(article.get('tickers') or '')))
+    article_assets = primary_article_assets(article)
+    crypto_headline = bool(set(normalize_terms(headline)) & STRONG_CRYPTO_CONTEXT or _CROSS_CHAIN.search(headline))
     if route == 'rescue' and _RACING_WATERCRAFT.search(image):
         story = f'{headline} {lead}'
         story_terms = set(normalize_terms(story))
@@ -295,6 +328,11 @@ def assess_subject(
         return SubjectAssessment()
     article_subject = _subject_label(article_assets)
     if article_assets and image_assets:
+        if route == 'rescue':
+            from .topic_relevance import crypto_image_match
+
+            if crypto_image_match(article, image):
+                return SubjectAssessment()
         return SubjectAssessment('asset_mismatch', article_subject, _subject_label(image_assets))
 
     image_subjects = _literal_subjects(image)
