@@ -292,7 +292,9 @@ def search_images(
     attempt_plan: list[tuple[int, ImageCandidate]] = []
     for group_index, group in enumerate(groups):
         reason = ""
-        if any(candidate_recent_local_usage(member, local_entries) for member in group.members):
+        if subject_rejected and any(member.asset_key in subject_rejected for member in group.members):
+            reason = "context_mismatch"
+        elif any(candidate_recent_local_usage(member, local_entries) for member in group.members):
             reason = "local_history_identity_reuse"
         elif any(candidate_recent_wp_usage(member, wp_entries) for member in group.members):
             reason = "wordpress_history_reuse"

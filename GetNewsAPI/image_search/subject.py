@@ -47,9 +47,9 @@ _ASSET_COMPARISON = re.compile(
 _SECONDARY_CONTEXT = re.compile(r'\b(?:amid|against the backdrop of|following|despite)\b', re.IGNORECASE)
 _SENTENCE_BREAK = re.compile(r'(?<!\bvs)[.!?]\s', re.IGNORECASE)
 _MARKET_TERMS = frozenset({'futures', 'liquidation', 'liquidations', 'market', 'markets', 'trading'})
-_RESCUE_MARKET_TERMS = _MARKET_TERMS | MARKET_TERMS | {'etfs', 'inflows', 'outflows', 'prices', 'selloff', 'rally'}
+_FINANCIAL_MARKET_TERMS = _MARKET_TERMS | MARKET_TERMS | {'etfs', 'inflows', 'outflows', 'prices', 'selloff', 'rally'}
 # An ETF can establish market context, but only other terms establish crypto context.
-_RESCUE_CRYPTO_TERMS = STRONG_CRYPTO_CONTEXT - {'etf'}
+_CRYPTO_SUBJECT_TERMS = STRONG_CRYPTO_CONTEXT - {'etf'}
 _PERCENTAGE_MOVE = re.compile(
     r'\b(?P<asset>[a-z0-9]+)(?:[’\']s)?(?: prices?)?\s+(?:(?:has|had|is|was)\s+)?'
     r'(?:fell|falls?|fallen|drop(?:ped|s)?|slid|declin(?:e|ed|es)|'
@@ -61,6 +61,40 @@ _PERCENTAGE_MOVE = re.compile(
 _RACING_WATERCRAFT = re.compile(r'\b(?:racing[ -]boats?|power[ -]?boats?|speed[ -]?boats?)\b', re.I)
 _WATERCRAFT_CONNECTION = re.compile(
     r'\b(?:motor[ -]?boats?|boat races?|boat racing|boating|sailing|sailboats?|yachts?|regattas?|watercraft)\b',
+    re.I,
+)
+
+_PERSON_INITIAL = re.compile(r'\b[A-Z]\.\s+(?=[A-Z][a-z])')
+_NAME_PART = r"[A-Z][a-z]+(?:[’'-][A-Za-z]+)*"
+_PERSON_NAME = rf'{_NAME_PART}(?:\s+{_NAME_PART}){{1,3}}'
+_OBITUARY_HEADLINE = re.compile(r'\b(?:death|dies|died|dead at|pass(?:es|ed) away|obituary)\b', re.I)
+_OBITUARY_PERSON = re.compile(
+    rf"\b(?:(?i:death of)\s+({_PERSON_NAME})|({_PERSON_NAME})"
+    r"(?:[’']s\s+(?i:death)|(?:, [^.!?]{1,100},)?\s+(?i:dies|(?:has )?died|passes away|passed away|is dead)))\b",
+)
+_COIN_DEPICTION = re.compile(r'\b(?:coins?|holding (?:an? )?(?:physical )?bitcoin)\b', re.I)
+_PRODUCE = re.compile(r'\b(?:vegetables?|eggplants?|fruit|fruits|fresh produce)\b', re.I)
+_MARKET_STALL = re.compile(r'\b(?:markets?|stalls?)\b', re.I)
+_FOOD_MARKET = re.compile(
+    r"\b(?:farmers?[’']?\s+markets?|(?:produce|grocery|food)\s+(?:markets?|stalls?|stands?))\b",
+    re.I,
+)
+_FINANCIAL_MARKET = re.compile(
+    r'\b(?:etfs?|(?:financial|stock|equity|bond|forex) markets?|(?:stock|equity|bond|index) futures)\b',
+    re.I,
+)
+
+_FOX = re.compile(r'\bfox(?:es)?\b', re.I)
+_FOX_ANIMAL = re.compile(r'\b(?:animals?|canines?|wildlife|fur|mammals?|habitats?|(?:arctic|red) fox(?:es)?)\b', re.I)
+_FOX_GRAPHIC = re.compile(r'\b(?:logos?|mascots?|icons?)\b', re.I)
+_PYLON = re.compile(r'\bpylons?\b', re.I)
+_TRANSMISSION_TOWER = re.compile(
+    r'\b(?:high[ -]voltage|transmission|power|electric(?:al|ity)?) towers?\b',
+    re.I,
+)
+_ELECTRIC_INFRASTRUCTURE = re.compile(
+    r'\b(?:electricity|electrical|electric power|electric(?:al)? grids?|'
+    r'power (?:grids?|lines?|pylons?|transmission)|high[ -]voltage|transmission lines?|substations?|energy supply)\b',
     re.I,
 )
 
@@ -168,6 +202,51 @@ def _subject_label(assets: set[str]) -> str:
     return ','.join(sorted(assets)[:6]) or 'crypto'
 
 
+def _has_produce_market(text: str) -> bool:
+    return bool(_FOOD_MARKET.search(text) or (_PRODUCE.search(text) and _MARKET_STALL.search(text)))
+
+
+def _v2_subject_conflict(headline: str, lead: str, image: str) -> SubjectAssessment:
+    produce_market = _has_produce_market(image)
+    obituary_coin = _OBITUARY_HEADLINE.search(headline) and _COIN_DEPICTION.search(image)
+    wildlife_fox = _FOX.search(image) and _FOX_ANIMAL.search(image) and not _FOX_GRAPHIC.search(image)
+    power_transmission = (_PYLON.search(image) or _TRANSMISSION_TOWER.search(image)) and (
+        _ELECTRIC_INFRASTRUCTURE.search(image)
+    )
+    if not (produce_market or obituary_coin or wildlife_fox or power_transmission):
+        return SubjectAssessment()
+
+    first_sentence = _SENTENCE_BREAK.split(_PERSON_INITIAL.sub('', lead), maxsplit=1)[0]
+    primary_text = f'{headline} {first_sentence}'
+    primary_terms = set(normalize_terms(primary_text))
+    primary_assets = _assets(primary_text)
+    story = f'{headline} {lead}'
+    if primary_assets or primary_terms & _CRYPTO_SUBJECT_TERMS:
+        if wildlife_fox and not _FOX_ANIMAL.search(story):
+            return SubjectAssessment('unrelated_subject', _subject_label(primary_assets), 'wildlife_fox')
+        if power_transmission and not (_ELECTRIC_INFRASTRUCTURE.search(story) or _TRANSMISSION_TOWER.search(story)):
+            return SubjectAssessment('unrelated_subject', _subject_label(primary_assets), 'power_transmission')
+
+    if produce_market and (
+        _FINANCIAL_MARKET.search(primary_text) or (primary_assets and primary_terms & _FINANCIAL_MARKET_TERMS)
+    ) and not _has_produce_market(story):
+        article_subject = _subject_label(primary_assets) if primary_assets else 'financial_market'
+        return SubjectAssessment('unrelated_subject', article_subject, 'produce_market')
+
+    if (
+        obituary_coin
+        and not (primary_assets or primary_terms & _CRYPTO_SUBJECT_TERMS)
+        and (_assets(image) or {'crypto', 'cryptocurrency'} & set(normalize_terms(image)))
+    ):
+        headline = _PERSON_INITIAL.sub('', headline)
+        image = _PERSON_INITIAL.sub('', image)
+        for match in _OBITUARY_PERSON.finditer(first_sentence):
+            person = re.compile(rf'\b{re.escape(match[1] or match[2])}\b', re.I)
+            if person.search(headline) and not person.search(image):
+                return SubjectAssessment('unrelated_subject', 'person_obituary', 'generic_crypto_coin')
+    return SubjectAssessment()
+
+
 def assess_subject(
     article: dict[str, Any], candidate: SubjectCandidate, *, route: str = 'strict',
 ) -> SubjectAssessment:
@@ -194,7 +273,7 @@ def assess_subject(
     if route == 'rescue' and _RACING_WATERCRAFT.search(image):
         story = f'{headline} {lead}'
         story_terms = set(normalize_terms(story))
-        crypto_market = (article_assets or story_terms & _RESCUE_CRYPTO_TERMS) and story_terms & _RESCUE_MARKET_TERMS
+        crypto_market = (article_assets or story_terms & _CRYPTO_SUBJECT_TERMS) and story_terms & _FINANCIAL_MARKET_TERMS
         asset_moved = any(
             _assets(match['asset'], tickers=tickers)
             for sentence in (headline, lead)
@@ -204,6 +283,10 @@ def assess_subject(
             _RACING_WATERCRAFT.search(story) or _WATERCRAFT_CONNECTION.search(story)
         ):
             return SubjectAssessment('unrelated_subject', _subject_label(article_assets), 'racing_watercraft')
+    if route in ('strict', 'rescue'):
+        topic_conflict = _v2_subject_conflict(headline, lead, image)
+        if topic_conflict.reason:
+            return topic_conflict
     if not article_assets and not crypto_headline:
         return SubjectAssessment()
 
