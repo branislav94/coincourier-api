@@ -24,9 +24,9 @@ class FetchScoringModelTests(unittest.TestCase):
         url = 'https://example.test/bitcoin'
         scores = {'url': url, 'gpt_importance': 0.8, 'is_breaking': 1}
         for setting, expected in (
-            (None, 'gpt-6.1-terra'),
-            ('  ', 'gpt-6.1-terra'),
-            (' gpt-5.6-luna ', 'gpt-5.6-luna'),
+            (None, 'gpt-5.6-luna'),
+            ('  ', 'gpt-5.6-luna'),
+            (' gpt-6.1-terra ', 'gpt-6.1-terra'),
         ):
             with self.subTest(setting=setting), patch.dict(os.environ), patch.object(fetcher._session, 'post') as post:
                 if setting is None:

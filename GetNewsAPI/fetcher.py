@@ -704,7 +704,7 @@ def ai_score_batch(items: List[Dict[str, Any]]) -> Dict[str, Dict[str, Any]]:
     }
 
     resp = _openai_chat({
-        'model': os.getenv('FETCH_SCORING_MODEL', '').strip() or 'gpt-6.1-terra',
+        'model': os.getenv('FETCH_SCORING_MODEL', '').strip() or 'gpt-5.6-luna',
         'reasoning_effort': 'low',
         "response_format": {"type": "json_object"},
         "messages": [
