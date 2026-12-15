@@ -12,6 +12,12 @@ from .queries import MARKET_TERMS, normalize_terms
 _ASSET_ALIASES = {
     'bitcoin': {'bitcoin', 'btc'},
     'ethereum': {'ethereum', 'eth'},
+    # Liquid staking tokens can share a thematic illustration with ETH,
+    # but a price chart for one instrument must not stand in for another.
+    'lseth': {'lseth'},
+    'steth': {'steth'},
+    'wsteth': {'wsteth'},
+    'cbeth': {'cbeth'},
     'xrp': {'xrp'},
     'tether': {'usdt'},
     'usd coin': {'usdc'},
