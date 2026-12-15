@@ -126,6 +126,8 @@ class StockRescueContext:
     candidate_groups: dict[int, int] = field(default_factory=dict)
     strict_attempted_transports: set[tuple[str, str]] = field(default_factory=set)
     article_context: dict[str, str] = field(default_factory=dict)
+    # Keep aliases even for candidates excluded before the first download.
+    observed: list[ImageCandidate] = field(default_factory=list, repr=False)
 
 
 @dataclass

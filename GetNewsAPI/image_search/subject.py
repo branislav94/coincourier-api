@@ -41,6 +41,11 @@ _AMBIGUOUS_ASSETS = {
 _KNOWN_ALIASES = frozenset().union(*_ASSET_ALIASES.values(), *_AMBIGUOUS_ASSETS.values())
 _DISTINCT_ALIASES = frozenset().union(*_ASSET_ALIASES.values())
 _ASSET_CUES = frozenset({'blockchain', 'coin', 'coins', 'cryptocurrency', 'crypto', 'ledger', 'protocol', 'token', 'tokens'})
+_TAPROOT_PROTOCOL = re.compile(
+    r'\b(?:pay[ -]to[ -]taproot|taproot[ -](?:address(?:es)?|outputs?|signatures?|transactions?|wallets?))\b',
+    re.I,
+)
+_TAPROOT_USERS = re.compile(r'\btaproot users?\b', re.I)
 _PAIR = re.compile(r'\b([a-z0-9]+)\s*/\s*([a-z0-9]+)\b', re.IGNORECASE)
 _CASHTAG = re.compile(r'(?<!\w)\$([a-z][a-z0-9]{1,9})\b', re.IGNORECASE)
 _TICKER = re.compile(r'(?<!\w)[A-Z][A-Z0-9]{1,9}(?!\w)')
@@ -173,6 +178,12 @@ def _assets(text: str, *, tickers: frozenset[str] = frozenset()) -> set[str]:
     terms = set(words)
     uppercase = {ticker.lower() for ticker in _TICKER.findall(text)}
     assets = {asset for asset, aliases in _ASSET_ALIASES.items() if aliases & terms}
+    # Neither an accounting ledger nor a botanical taproot identifies Bitcoin.
+    if 'taproot' in terms and (
+        _TAPROOT_PROTOCOL.search(text)
+        or (_TAPROOT_USERS.search(text) and terms & {'ledger', 'wallet', 'wallets', 'signing', 'schnorr'})
+    ):
+        assets.add('bitcoin')
     qualified_names = set(tickers) | {ticker.lower() for ticker in _CASHTAG.findall(text)}
     for pair in _PAIR.findall(text.lower()):
         if _DISTINCT_ALIASES.intersection(pair):

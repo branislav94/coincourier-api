@@ -151,7 +151,7 @@ class _IdentityGroup:
     members: list[ImageCandidate]
 
 
-def _group_ranked_candidates(
+def group_ranked_candidates(
     candidates: list[ImageCandidate],
     linkage_candidates: list[ImageCandidate],
 ) -> list[_IdentityGroup]:
@@ -246,7 +246,7 @@ def search_images(
                         and not context_rejection_reason(candidate, article)
                         for candidate in group.variants
                     )
-                    for group in _group_ranked_candidates(initial, initial)
+                    for group in group_ranked_candidates(initial, initial)
                 ):
                     break
                 round_providers = [provider for provider in provider_list if provider.provider_name not in failures]
@@ -323,7 +323,7 @@ def search_images(
     thematic_ids = {key for key, match in matches.items() if match == 'thematic'}
     if thematic_ids:
         ordered.sort(key=lambda candidate: id(candidate) in thematic_ids)
-    groups = _group_ranked_candidates(ordered, observed)
+    groups = group_ranked_candidates(ordered, observed)
     image_downloader = downloader or ImageDownloader()
     rescue_context = create_rescue_context(
         observed,

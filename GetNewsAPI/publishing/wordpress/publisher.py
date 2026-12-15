@@ -31,6 +31,7 @@ from config import (
     IMAGE_FALLBACK_PROVIDER,
     IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED,
     IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT,
+    IMAGE_STOCK_LIBRARY_REUSE_ENABLED,
     IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED,
     IMAGE_GENERATION_ON_PROVIDER_ERROR,
     IMAGE_MIN_HEIGHT,
@@ -65,6 +66,7 @@ from image_search.models import ImageSearchResult, RescueValidationResult
 from image_search.photo_description import normalize_photo_description
 from image_search.preparation import cover_bytes_to_1536x1024 as _cover_bytes_to_1536x1024
 from .attribution import build_public_attribution
+from .stock_library import reuse_published_stock
 from image_search.license_policy import normalize_license_name
 from image_search.reuse import record_image_usage
 from image_search.subject_policy import article_correlation_id
@@ -1367,6 +1369,8 @@ def _stock_image_content_v2(
 def _candidate_stock_content(candidate: Any, downloaded: Any, converted: Any) -> tuple[bytes, str, dict[str, Any]]:
     content, dims = converted
     metadata = {
+        'prepared_sha256': hashlib.sha256(content).hexdigest(),
+        'subject_text': getattr(candidate, 'subject_text', ''),
         "provider": candidate.provider,
         "asset_id": candidate.asset_id,
         "asset_key": candidate.asset_key,
@@ -1462,7 +1466,7 @@ def _upload_v2_stock_route(
     image_meta: dict[str, Any],
     primary_generated_provider: str,
 ) -> tuple[int | None, dict[str, Any]]:
-    """Complete strict stock, then safe emergency stock, before generation."""
+    '''Try strict stock, live rescue and the published library before generation.'''
     context: dict[str, Any] = {}
     ready: tuple[int | None, dict[str, Any]] | None = None
     vision_check: VisionCheck | None = None
@@ -1497,9 +1501,11 @@ def _upload_v2_stock_route(
         correlation = getattr(result, "article_correlation_id", "") or hashlib.sha256(
             str(article.get("id") or article.get("news_url") or title).encode("utf-8")
         ).hexdigest()[:12]
-        reason = "emergency_stock_selected" if media_id and metadata.get("emergency_stock_rescue") else (
-            "featured_image_selected" if media_id else "final_image_failure"
-        )
+        reason = 'featured_image_selected' if media_id else 'final_image_failure'
+        if media_id and metadata.get('stock_library_reused'):
+            reason = 'stock_library_selected'
+        elif media_id and metadata.get('emergency_stock_rescue'):
+            reason = 'emergency_stock_selected'
         logger.log(
             logging.INFO if media_id else logging.ERROR,
             "[IMG-V2] image_terminal article=%s reason=%s strict_stock_selected=%s "
@@ -1507,19 +1513,19 @@ def _upload_v2_stock_route(
             "emergency_attempts=%s emergency_completed=%s "
             "emergency_selected=%s emergency_selected_provider=%s emergency_original_rejection_reason=%s "
             'final_generation_rescue_allowed=%s final_image_source=%s final_image_failure=%s '
-            'stock_relevance=%s emergency_cached_finishes=%s generation_attempts=%s',
+            'stock_relevance=%s emergency_cached_finishes=%s generation_attempts=%s stock_library_reused=%s',
             correlation, reason, metadata["strict_stock_selected"], metadata["emergency_stock_rescue_attempted"],
             metadata["emergency_candidates_available"], metadata["emergency_download_attempts"],
             metadata["emergency_attempts"], metadata["emergency_completed"],
             metadata["emergency_selected"], metadata["emergency_selected_provider"], metadata["emergency_original_rejection_reason"],
             metadata["final_generation_rescue_allowed"], metadata["final_image_source"], metadata["final_image_failure"],
             metadata.get('stock_relevance', ''), metadata['emergency_cached_finishes'],
-            ','.join(generation_attempts) or 'none',
+            ','.join(generation_attempts) or 'none', bool(metadata.get('stock_library_reused')),
         )
         return media_id, metadata
 
     def reject_stock_crop(content: bytes, metadata: dict[str, Any]) -> bool:
-        '''Share one article budget and rejection history across both stock stages.'''
+        '''Share one article budget and rejection history across all stock stages.'''
         nonlocal vision_check
         correlation = getattr(context.get("result"), "article_correlation_id", "") or article_correlation_id(article)
         provider, asset_id = metadata["provider"], metadata["asset_id"] or metadata["asset_key"]
@@ -1544,6 +1550,8 @@ def _upload_v2_stock_route(
                 checked_at_utc=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             )
         route = 'rescue' if metadata.get('emergency_stock_rescue') else 'strict'
+        if metadata.get('stock_library_reused'):
+            route = 'library'
         decision.log(correlation, provider, asset_id, route=route)
         return decision.rejected
 
@@ -1602,6 +1610,15 @@ def _upload_v2_stock_route(
     summary.update(rescue_result.emergency_summary)
     if ready:
         return finish(ready)
+
+    if (IMAGE_STOCK_LIBRARY_REUSE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED
+            and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0):
+        reused = reuse_published_stock(
+            article, strict_result, same_origin=WordPressPublisher._same_wordpress_origin,
+            reject_crop=reject_stock_crop if vision_rule else None,
+        )
+        if reused:
+            return finish(reused)
 
     generation_allowed = _generation_allowed_after_search(exhausted)
     # This final policy is separate from the normal provider-error gate. It can
@@ -2159,6 +2176,15 @@ class WordPressPublisher:
     def external_media_exists(self, external_id: int) -> bool:
         with mysql.connector.connect(**WP_DB_CONFIG) as wp_conn:
             return wordpress_persistence.media_exists(wp_conn, external_id)
+
+    def validate_shared_stock(self, external_id: int, metadata: dict[str, Any]) -> bool:
+        '''Require a recorded checksum and recheck the attachment, credit and crop on retry.'''
+        from .stock_attachment import load_stock_attachment
+
+        digest = metadata.get('prepared_sha256')
+        if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            return False
+        return load_stock_attachment(external_id, metadata) is not None
 
     def find_external_media(self, publication_key: str) -> int | None:
         with mysql.connector.connect(**WP_DB_CONFIG) as wp_conn:
