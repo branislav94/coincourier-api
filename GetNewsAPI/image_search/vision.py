@@ -255,16 +255,17 @@ class VisionDecision:
     def rejected(self) -> bool:
         return self.decision == "reject"
 
-    def log(self, correlation: str, provider: str, asset_id: str) -> None:
+    def log(self, correlation: str, provider: str, asset_id: str, *, route: str = 'rescue') -> None:
+        '''Correlate a preview decision with the selection stage and final image.'''
         level = logging.WARNING if self.decision == "would_reject" else logging.INFO
         logger.log(
             level,
             "[IMG-VISION] at_utc=%s article=%s provider=%s asset_id=%s mode=%s decision=%s "
-            "reason=%s status=%s units_reserved=%s latency_ms=%d labels=%s",
+            'reason=%s status=%s units_reserved=%s latency_ms=%d route=%s labels=%s',
             self.checked_at_utc, _log_identifier(correlation), _log_identifier(provider),
             _log_identifier(asset_id), self.mode, self.decision, self.reason, self.status,
             self.units_reserved if self.units_reserved is not None else "unknown",
-            self.latency_ms, json.dumps(self.labels, separators=(",", ":")),
+            self.latency_ms, route, json.dumps(self.labels, separators=(',', ':')),
         )
 
 

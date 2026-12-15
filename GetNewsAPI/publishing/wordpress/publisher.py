@@ -50,6 +50,7 @@ from config import (
     PUBLIC_COPY_GATE_MODE,
     STOCK_IMAGE_TIMEOUT_SECONDS,
     STOCK_IMAGE_VISION_MODE,
+    STOCK_IMAGE_VISION_SCOPE,
     STOCK_IMAGE_VISION_MONTHLY_UNIT_LIMIT,
     USE_API_IMAGES,
     USE_SOURCE_IMAGES,
@@ -68,7 +69,7 @@ from image_search.license_policy import normalize_license_name
 from image_search.reuse import record_image_usage
 from image_search.subject_policy import article_correlation_id
 from image_search.vision import VisionCheck, VisionDecision
-from image_search.vision_policy import build_vision_conflict_rule, classify_vision_topic
+from image_search.vision_policy import build_stock_vision_rule, build_vision_conflict_rule, classify_vision_topic
 from duplicate_detection.enforcement import DUPLICATE_COUNTER_NAMES
 from duplicate_detection.publication import (
     PublicationDuplicateGuard, PublicationDuplicateRejected, PublicationDuplicateUnavailable,
@@ -1466,6 +1467,7 @@ def _upload_v2_stock_route(
     ready: tuple[int | None, dict[str, Any]] | None = None
     vision_check: VisionCheck | None = None
     vision_rule = None
+    generation_attempts: list[str] = []
     summary: dict[str, Any] = {
         "strict_stock_selected": False,
         "emergency_stock_rescue_attempted": False,
@@ -1479,6 +1481,11 @@ def _upload_v2_stock_route(
         "emergency_original_rejection_reason": "",
         "final_generation_rescue_allowed": False,
     }
+
+    def generate(provider: str, *, fallback_used: bool) -> tuple[bytes, str, dict[str, Any]] | None:
+        '''Count image-provider attempts separately from the final WordPress media source.'''
+        generation_attempts.append(provider)
+        return _generated_image_content(provider, title, hashtags, fallback_used=fallback_used)
 
     def finish(value: tuple[int | None, dict[str, Any]]) -> tuple[int | None, dict[str, Any]]:
         media_id, metadata = value
@@ -1500,17 +1507,19 @@ def _upload_v2_stock_route(
             "emergency_attempts=%s emergency_completed=%s "
             "emergency_selected=%s emergency_selected_provider=%s emergency_original_rejection_reason=%s "
             'final_generation_rescue_allowed=%s final_image_source=%s final_image_failure=%s '
-            'stock_relevance=%s emergency_cached_finishes=%s',
+            'stock_relevance=%s emergency_cached_finishes=%s generation_attempts=%s',
             correlation, reason, metadata["strict_stock_selected"], metadata["emergency_stock_rescue_attempted"],
             metadata["emergency_candidates_available"], metadata["emergency_download_attempts"],
             metadata["emergency_attempts"], metadata["emergency_completed"],
             metadata["emergency_selected"], metadata["emergency_selected_provider"], metadata["emergency_original_rejection_reason"],
             metadata["final_generation_rescue_allowed"], metadata["final_image_source"], metadata["final_image_failure"],
             metadata.get('stock_relevance', ''), metadata['emergency_cached_finishes'],
+            ','.join(generation_attempts) or 'none',
         )
         return media_id, metadata
 
-    def reject_rescue_crop(content: bytes, metadata: dict[str, Any]) -> bool:
+    def reject_stock_crop(content: bytes, metadata: dict[str, Any]) -> bool:
+        '''Share one article budget and rejection history across both stock stages.'''
         nonlocal vision_check
         correlation = getattr(context.get("result"), "article_correlation_id", "") or article_correlation_id(article)
         provider, asset_id = metadata["provider"], metadata["asset_id"] or metadata["asset_key"]
@@ -1534,14 +1543,15 @@ def _upload_v2_stock_route(
                 latency_ms=round((monotonic() - started_at) * 1000),
                 checked_at_utc=datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
             )
-        decision.log(correlation, provider, asset_id)
+        route = 'rescue' if metadata.get('emergency_stock_rescue') else 'strict'
+        decision.log(correlation, provider, asset_id, route=route)
         return decision.rejected
 
     def persist_candidate(candidate: Any, downloaded: Any, converted: Any) -> RescueValidationResult:
         nonlocal ready
         selected_image = _candidate_stock_content(candidate, downloaded, converted)
-        if vision_rule and selected_image[2].get("emergency_stock_rescue"):
-            value = _upload_prepared_image(selected_image, article, image_meta, reject_rescue_crop=reject_rescue_crop)
+        if vision_rule:
+            value = _upload_prepared_image(selected_image, article, image_meta, reject_stock_crop=reject_stock_crop)
         else:
             value = _upload_prepared_image(selected_image, article, image_meta)
         if value[0]:
@@ -1559,6 +1569,9 @@ def _upload_v2_stock_route(
                 return finish(value)
             image_meta["featured_image_rejected_reason"] = value[1].get("featured_image_rejected_reason") or "media_upload_failed"
 
+    if STOCK_IMAGE_VISION_MODE in {'shadow', 'enforce'} and STOCK_IMAGE_VISION_SCOPE == 'stock':
+        vision_rule = build_stock_vision_rule(article)
+
     selected, exhausted = _search_stock_image_content(
         article, context=context, candidate_validator=persist_candidate,
     )
@@ -1575,7 +1588,8 @@ def _upload_v2_stock_route(
         image_meta["featured_image_rejected_reason"] = value[1].get("featured_image_rejected_reason") or "media_upload_failed"
 
     strict_result = context.get("result") or ImageSearchResult(all_available_providers_exhausted=exhausted)
-    if STOCK_IMAGE_VISION_MODE != "off" and IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED:
+    if (STOCK_IMAGE_VISION_SCOPE == 'rescue' and STOCK_IMAGE_VISION_MODE != 'off'
+            and IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED):
         topic = classify_vision_topic(article)
         if topic in {"hardware_wallet", "financial_record"}:
             vision_rule = build_vision_conflict_rule(topic)
@@ -1601,7 +1615,7 @@ def _upload_v2_stock_route(
         )
         for provider in ("grok", "openai"):
             try:
-                selected = _generated_image_content(provider, title, hashtags, fallback_used=provider == "openai")
+                selected = generate(provider, fallback_used=provider == 'openai')
             except Exception as exc:
                 logger.warning(
                     "[IMG-V2] final generated rescue failed provider=%s error_type=%s",
@@ -1615,14 +1629,14 @@ def _upload_v2_stock_route(
     selected = None
     if image_meta["mode"] == "stock":
         if generation_allowed and _openai_fallback_enabled():
-            selected = _generated_image_content("openai", title, hashtags, fallback_used=True)
+            selected = generate('openai', fallback_used=True)
     else:
         if generation_allowed:
-            selected = _generated_image_content(primary_generated_provider, title, hashtags, fallback_used=False)
+            selected = generate(primary_generated_provider, fallback_used=False)
         if not selected and USE_SOURCE_IMAGES and image_meta["priority"] == "stock_first":
             selected = _maybe_source_image_content(url)
         if not selected and generation_allowed and _openai_fallback_enabled() and primary_generated_provider != "openai":
-            selected = _generated_image_content("openai", title, hashtags, fallback_used=True)
+            selected = generate('openai', fallback_used=True)
     if not selected:
         return finish((None, image_meta))
     return finish(_upload_prepared_image(selected, article, image_meta))
@@ -1780,7 +1794,7 @@ def _upload_prepared_image(
     article_context: dict[str, Any],
     image_meta: dict[str, Any],
     *,
-    reject_rescue_crop: Callable[[bytes, dict[str, Any]], bool] | None = None,
+    reject_stock_crop: Callable[[bytes, dict[str, Any]], bool] | None = None,
 ) -> tuple[int | None, dict[str, Any]]:
     content, filename, selected_meta = selected
     image_meta = dict(image_meta)
@@ -1808,7 +1822,7 @@ def _upload_prepared_image(
         image_meta["credit_text"] = credit_text
         image_meta["attribution_text"] = credit_text
 
-    if reject_rescue_crop is not None and reject_rescue_crop(content, image_meta):
+    if reject_stock_crop is not None and reject_stock_crop(content, image_meta):
         image_meta["featured_image_rejected_reason"] = VISION_CONTEXT_MISMATCH
         return None, image_meta
 
