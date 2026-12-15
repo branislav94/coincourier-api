@@ -5,6 +5,7 @@ import ipaddress
 import logging
 import math
 import re
+from collections import Counter
 from typing import Callable
 from urllib.parse import urlsplit
 
@@ -157,6 +158,15 @@ def _hard_safety_reason(candidate: ImageCandidate, context: StockRescueContext) 
     return ""
 
 
+def _log_relevance_exclusion(context: StockRescueContext, candidate: ImageCandidate, reason: str) -> None:
+    '''Record provider and asset identifiers using the rescue audit format.'''
+    logger.info(
+        '[IMG-RESCUE] excluded article=%s provider=%s asset_id=%s reason=%s',
+        context.article_correlation_id, _log_identifier(candidate.provider),
+        _log_identifier(candidate.asset_id or candidate.asset_key), reason,
+    )
+
+
 def create_rescue_context(
     candidates: list[ImageCandidate], *, provider_precedence: tuple[str, ...],
     downloader: ImageDownloader, license_policy: ImageLicensePolicy,
@@ -206,6 +216,15 @@ def create_rescue_context(
         context.candidate_groups[id(candidate)] for candidate in candidates
         if candidate.asset_key in subject_rejected
     }
+    conflicting_alias_groups: set[int] = set()
+    if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE:
+        group_sizes = Counter(context.candidate_groups.values())
+        for candidate in candidates:
+            root = context.candidate_groups[id(candidate)]
+            if group_sizes[root] <= 1:
+                continue
+            if rescue_relevance_match(candidate, retained_context) == 'relevance_no_subject_match':
+                conflicting_alias_groups.add(root)
     for candidate in candidates:
         root = context.candidate_groups[id(candidate)]
         try:
@@ -219,6 +238,9 @@ def create_rescue_context(
                 "[IMG-RESCUE] excluded article=%s provider=%s asset_key=%s reason=%s",
                 article_correlation_id, candidate.provider, candidate.asset_key, hard_reason,
             )
+            continue
+        if root in conflicting_alias_groups:
+            _log_relevance_exclusion(context, candidate, 'relevance_no_subject_match')
             continue
         reasons: list[str] = []
         if candidate.final_score < candidate.provider_threshold:
@@ -398,12 +420,13 @@ def rescue_images(
         if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE or cached_finish:
             match = rescue_relevance_match(candidate, context.article_context)
             if match not in ('direct', 'thematic'):
-                hard_fail_group(context, candidate, match)
-                logger.info(
-                    "[IMG-RESCUE] excluded article=%s provider=%s asset_id=%s reason=%s",
-                    context.article_correlation_id, _log_identifier(candidate.provider),
-                    _log_identifier(candidate.asset_id or candidate.asset_key), match,
-                )
+                if match == 'relevance_no_description':
+                    # Another record for this URL may describe the same asset.
+                    entry.hard_reason = match
+                    entry.downloaded = None
+                else:
+                    hard_fail_group(context, candidate, match)
+                _log_relevance_exclusion(context, candidate, match)
                 continue
             candidate.metadata['stock_relevance'] = match
         context.processed_transports.add(key)

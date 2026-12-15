@@ -22,7 +22,7 @@ from .downloader import ImageDownloadError, ImageDownloader, perceptual_hash_dis
 from .license_policy import ImageLicensePolicy
 from .models import DownloadedImage, ImageCandidate, ImageSearchResult, RescueValidationResult
 from .emergency import (
-    create_rescue_context, emergency_summary, hard_fail_group, hard_fail_transport,
+    VISION_CONTEXT_MISMATCH, create_rescue_context, emergency_summary, hard_fail_group, hard_fail_transport,
     mark_soft_rejection, remember_download, validation_outcome,
 )
 from .provider import ImageSearchProvider, ProviderUnavailable
@@ -45,6 +45,7 @@ from .topic_relevance import crypto_story
 
 
 logger = logging.getLogger(__name__)
+_THEMATIC_QUERY = 'cryptocurrency coins'
 
 
 def _reject(
@@ -124,6 +125,16 @@ def _known_dimensions_are_valid(candidate: ImageCandidate) -> tuple[bool, str]:
     return True, ""
 
 
+def _metadata_rejection(candidate: ImageCandidate, policy: ImageLicensePolicy) -> str:
+    '''Check known metadata required for stock selection before downloading.'''
+    if not policy.validate(candidate)[0]:
+        return 'license_rejected'
+    if not (candidate.usable_url and (candidate.source_page_url or candidate.canonical_source)
+            and candidate.asset_key and candidate.attribution_text):
+        return 'required_fields'
+    return _known_dimensions_are_valid(candidate)[1]
+
+
 def _download_matches_seen(downloaded: DownloadedImage, seen: list[DownloadedImage]) -> bool:
     for prior in seen:
         if prior.content_sha256 == downloaded.content_sha256:
@@ -181,6 +192,11 @@ def _group_ranked_candidates(
     return list(groups.values())
 
 
+def _has_relevance_conflict(group: _IdentityGroup, matches: dict[int, str]) -> bool:
+    '''Propagate contrary evidence across aliases without treating missing text as a conflict.'''
+    return any(matches.get(id(member)) == 'relevance_no_subject_match' for member in group.members)
+
+
 def search_images(
     article: dict,
     *,
@@ -211,37 +227,64 @@ def search_images(
     }
     if not provider_list:
         failures["registry"] = "no image search providers are enabled"
-    with ThreadPoolExecutor(max_workers=max(1, min(3, len(provider_list)))) as executor:
-        futures = {
-            executor.submit(_collect_provider_candidates, provider, queries): provider
-            for provider in provider_list
-        }
-        for future in as_completed(futures):
-            provider = futures[future]
-            try:
-                provider_candidates, error, search_stats = future.result()
-            except Exception as exc:
-                provider_candidates = []
-                error = _safe_provider_failure(exc)
-                search_stats = {}
-            collected[provider.provider_name] = provider_candidates
-            provider_stats[provider.provider_name].update(search_stats)
-            if error:
-                failures[provider.provider_name] = error
-                provider_stats[provider.provider_name]["rejected_by_reason"]["provider_failed"] = 1
-                logger.warning(
-                    "[IMG-V2] provider failed article=%s provider=%s reason=provider_failed error=%s",
-                    correlation,
-                    provider.provider_name,
-                    error,
-                )
-            elif provider_stats[provider.provider_name]["raw"] == 0:
-                logger.info(
-                    "[IMG-V2] article=%s provider=%s reason=provider_no_results",
-                    correlation, provider.provider_name,
-                )
-
     policy = license_policy or ImageLicensePolicy(IMAGE_LICENSE_ALLOWLIST)
+    check_relevance = IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE and crypto_story(article)
+    matches: dict[int, str] = {}
+    with ThreadPoolExecutor(max_workers=max(1, min(3, len(provider_list)))) as executor:
+        for thematic_round in (False, True):
+            round_providers = provider_list
+            round_queries = queries
+            if thematic_round:
+                if not check_relevance or _THEMATIC_QUERY in queries:
+                    break
+                # Low-scoring and recently used photos can still win rescue.
+                initial = [candidate for candidates in collected.values() for candidate in candidates]
+                if any(
+                    not _has_relevance_conflict(group, matches) and any(
+                        matches[id(candidate)] in ('direct', 'thematic')
+                        and not _metadata_rejection(candidate, policy)
+                        and not context_rejection_reason(candidate, article)
+                        for candidate in group.variants
+                    )
+                    for group in _group_ranked_candidates(initial, initial)
+                ):
+                    break
+                round_providers = [provider for provider in provider_list if provider.provider_name not in failures]
+                if not round_providers:
+                    break
+                round_queries = [_THEMATIC_QUERY]
+                logger.info(
+                    '[IMG-V2] thematic_stock_query article=%s query=%r providers=%s',
+                    correlation, _THEMATIC_QUERY, [provider.provider_name for provider in round_providers],
+                )
+            futures = {
+                executor.submit(_collect_provider_candidates, provider, round_queries): provider
+                for provider in round_providers
+            }
+            for future in as_completed(futures):
+                provider = futures[future]
+                name = provider.provider_name
+                try:
+                    candidates, error, search_stats = future.result()
+                except Exception as exc:
+                    candidates, error, search_stats = [], _safe_provider_failure(exc), {}
+                collected.setdefault(name, []).extend(candidates)
+                if check_relevance:
+                    matches.update((id(candidate), rescue_relevance_match(candidate, article)) for candidate in candidates)
+                stats = provider_stats[name]
+                stats['raw'] += search_stats.get('raw', 0)
+                stats['normalized'] += search_stats.get('normalized', 0)
+                reasons = stats['rejected_by_reason']
+                for reason, count in search_stats.get('rejected_by_reason', {}).items():
+                    reasons[reason] = reasons.get(reason, 0) + count
+                if error:
+                    failures[name] = error
+                    reasons['provider_failed'] = 1
+                    logger.warning('[IMG-V2] provider failed article=%s provider=%s reason=provider_failed error=%s',
+                                   correlation, name, error)
+                elif stats['raw'] == 0:
+                    logger.info('[IMG-V2] article=%s provider=%s reason=provider_no_results', correlation, name)
+
     local_entries = load_image_usage() if local_usage is None and provider_list else (local_usage or [])
     wp_entries = load_recent_wp_image_usage() if recent_wp_usage is None and provider_list else (recent_wp_usage or [])
     rejection_counts: Counter[str] = Counter()
@@ -249,9 +292,6 @@ def search_images(
     observed = [candidate for name in provider_names for candidate in collected.get(name, [])]
     # Scores include query and provenance metadata. For crypto stories, confirm
     # what each photo depicts before a high score can send it to WordPress.
-    matches = {
-        id(candidate): rescue_relevance_match(candidate, article) for candidate in observed
-    } if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE and crypto_story(article) else {}
     subject_rejected = rejected_subject_assets(
         observed, article, mode=STOCK_IMAGE_SUBJECT_MODE, route='strict', correlation=correlation,
     )
@@ -268,20 +308,7 @@ def search_images(
                 reason = "score_below_threshold"
             else:
                 provider_stats[provider_name]["above_threshold"] += 1
-                license_valid, _license_reason = policy.validate(candidate)
-                if not license_valid:
-                    reason = "license_rejected"
-                elif (
-                    not candidate.usable_url
-                    or not (candidate.source_page_url or candidate.canonical_source)
-                    or not candidate.asset_key
-                    or not candidate.attribution_text
-                ):
-                    reason = "required_fields"
-                else:
-                    dimensions_valid, dimensions_reason = _known_dimensions_are_valid(candidate)
-                    if not dimensions_valid:
-                        reason = dimensions_reason
+                reason = _metadata_rejection(candidate, policy)
                 match = matches.get(id(candidate))
                 if not reason and match and match not in ('direct', 'thematic'):
                     reason = match
@@ -309,6 +336,8 @@ def search_images(
         reason = ""
         if subject_rejected and any(member.asset_key in subject_rejected for member in group.members):
             reason = "context_mismatch"
+        elif matches and _has_relevance_conflict(group, matches):
+            reason = 'relevance_no_subject_match'
         elif any(candidate_recent_local_usage(member, local_entries) for member in group.members):
             reason = "local_history_identity_reuse"
         elif any(candidate_recent_wp_usage(member, wp_entries) for member in group.members):
@@ -391,7 +420,11 @@ def search_images(
                 download_accepted, validation_reason = False, "conversion_failed"
             if not download_accepted:
                 _reject(candidate, validation_reason, rejection_counts, provider_stats, correlation)
-                hard_fail_transport(rescue_context, candidate, validation_reason)
+                if validation_reason == VISION_CONTEXT_MISMATCH:
+                    blocked_groups[group_index] = validation_reason
+                    hard_fail_group(rescue_context, candidate, validation_reason)
+                else:
+                    hard_fail_transport(rescue_context, candidate, validation_reason)
                 # A conversion failure may be specific to this delivery. Keep
                 # cross-group content deduplication without poisoning its own
                 # alternate URL, even if that alternate delivers identical bytes.

@@ -184,6 +184,77 @@ class VisionPublishingTests(unittest.TestCase):
                 else:
                     generation.assert_not_called()
 
+    def enable_stock_review(self) -> None:
+        '''Match the opt-in V2 crypto relevance settings used by the DEV publisher.'''
+        self.enterContext(patch.object(publisher, 'STOCK_IMAGE_VISION_SCOPE', 'stock'))
+        for module in (emergency, selection):
+            self.enterContext(patch.object(module, 'IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True))
+
+    def test_stock_shadow_reviews_strict_before_wordpress_without_changing_selection(self) -> None:
+        '''A high confidence false caption is observable in shadow without causing generation.'''
+        self.enable_stock_review()
+        first = rescue_fixtures.stock('pixabay', '7929733', 0.95)
+        first.subject_text = 'Bitcoin coin'
+        with self.assertLogs(level='INFO') as logs:
+            metadata, http, _, generation, _, events = self.publish_fixture(
+                [(first, 'green')], article=rescue_fixtures.ARTICLE, mode='shadow',
+                responses=[google_response(('Curlew', 0.96))],
+            )
+        self.assertTrue(metadata['strict_stock_selected'])
+        self.assertEqual(metadata['asset_key'], first.asset_key)
+        self.assertEqual(events, ['vision', 'media', 'media/701', 'posts'])
+        self.assertEqual(http.call_count, 1)
+        generation.assert_not_called()
+        decisions = [line for line in logs.output if '[IMG-VISION]' in line]
+        self.assertTrue(any('image_terminal' in line and 'generation_attempts=none' in line for line in logs.output))
+        self.assertEqual(len(decisions), 1)
+        for field in ('route=strict', 'decision=would_reject', 'reason=wildlife_bird',
+                      f'article={article_correlation_id(rescue_fixtures.ARTICLE)}'):
+            self.assertIn(field, decisions[0])
+
+    def test_stock_enforcement_skips_aliases_and_keeps_thematic_rescue_over_generation(self) -> None:
+        '''Reject the whole mislabeled asset and allow a Bitcoin illustration on an XRP story.'''
+        self.enable_stock_review()
+        first = rescue_fixtures.stock('pixabay', '7929733', 0.95)
+        alternate = rescue_fixtures.stock('pixabay', '23', 0.92)
+        rescue_alias = rescue_fixtures.stock('pixabay', '24', 0.70)
+        for item in (first, alternate, rescue_alias):
+            item.subject_text = 'XRP coin'
+            item.canonical_source = first.canonical_source
+        second = rescue_fixtures.stock('pexels', '707', 0.65)
+        second.subject_text = 'Bitcoin coin'
+        with self.assertLogs(level='INFO') as logs:
+            metadata, http, wp, generation, downloads, events = self.publish_fixture(
+                [(first, 'green'), (alternate, 'red'), (rescue_alias, 'yellow'), (second, 'orange')],
+                article={**rescue_fixtures.ARTICLE, 'title': 'XRP drops in a market selloff'},
+                responses=[google_response(('Bird', 0.98)), google_response(('Bitcoin', 0.93))],
+            )
+        self.assertEqual(downloads.calls, [first.usable_url, second.usable_url])
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual(events, ['vision', 'vision', 'media', 'media/701', 'posts'])
+        self.assertEqual(metadata['asset_key'], second.asset_key)
+        self.assertEqual(metadata['stock_relevance'], 'thematic')
+        self.assertEqual(wp.call_args_list[1].kwargs['json']['caption'], second.attribution_text)
+        generation.assert_not_called()
+        self.assertTrue(any('decision=abstain' in line and 'route=rescue' in line for line in logs.output))
+
+    def test_stock_review_shares_two_submission_ceiling_across_stages(self) -> None:
+        '''Two strict conflicts cannot spend more units in rescue or discard uncertain stock.'''
+        self.enable_stock_review()
+        images = [(rescue_fixtures.stock('pexels', str(i), score), color)
+                  for i, (score, color) in enumerate(((0.98, 'green'), (0.86, 'red'), (0.62, 'orange')), 1)]
+        for candidate, _ in images:
+            candidate.subject_text = 'Bitcoin coin'
+        with self.assertLogs(level='INFO') as logs:
+            metadata, http, _, generation, _, _ = self.publish_fixture(
+                images, article=rescue_fixtures.ARTICLE,
+                responses=[google_response(('Bird', 0.98)), google_response(('Vinyl record', 0.95))],
+            )
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual(metadata['asset_key'], images[-1][0].asset_key)
+        self.assertTrue(any('reason=article_limit' in line and 'route=rescue' in line for line in logs.output))
+        generation.assert_not_called()
+
     def test_commons_flickr_credit_falls_through_to_the_next_stock_photo(self) -> None:
         '''Use both V2 routes to publish the first representable credit as featured media.'''
         original = 'https://www.flickr.com/photos/justanothercreativesoul/52687909661/'

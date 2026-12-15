@@ -1,8 +1,15 @@
-# DEV stock-image Vision pilot
+# DEV stock-image Vision review
 
-Cloud Vision checks the prepared crop of an eligible V2 emergency stock candidate after strict selection has finished. Stock eligibility and credits still come from the existing provider and WordPress checks. The request contains one metadata-free JPEG preview with a long edge of at most 768 px and one Label Detection feature. CoinCourier evaluates the headline and lead locally. [Featured image rescue](GETNEWSAPI_FEATURED_IMAGE_RESCUE.md) · [Google Label Detection](https://docs.cloud.google.com/vision/docs/labels)
+CoinCourier evaluates the headline and lead locally. For an eligible V2 stock candidate the Google request contains one metadata-free JPEG of the prepared crop, with a long edge of at most 768 px, and one Label Detection feature. Provider eligibility, license checks and required credits apply to both routes. [Featured image rescue](GETNEWSAPI_FEATURED_IMAGE_RESCUE.md) · [Google Label Detection](https://docs.cloud.google.com/vision/docs/labels)
 
-The pilot looks for two conflicts. A Coldcard, hardware-wallet or recovery-seed article can conflict with `dandelion` or a similarly specific botanical label. A financial-record or record ETF-flow article can conflict with `vinyl record`, `record player` or `turntable`. The conflict threshold is `0.90`. Plausible on-topic labels such as `usb flash drive`, `electronic device`, `market chart` or `financial document` veto a conflict at `0.70` or higher. Mixed topics and generic labels alone yield no rejection. A score expresses Google's confidence in its label. For example, a USB label leaves the exact hardware model unverified.
+| `STOCK_IMAGE_VISION_SCOPE` | Crops eligible for review |
+| --- | --- |
+| `rescue` (default) | The original two checks on emergency stock. A hardware-wallet or recovery-seed story can conflict with a dandelion photo. A financial-record or record ETF-flow story can conflict with a vinyl record. |
+| `stock` | Otherwise uploadable strict and emergency stock crops for crypto stories and the original pilot topics. |
+
+A Bitcoin coin can illustrate an XRP story. A Bitcoin price chart presents data about a different asset, and a curlew on a fence is unrelated. Source descriptions can identify a different chart ticker. Google labels may leave the ticker unresolved.
+
+For a crypto story, specific bird, fox, produce-market, botanical or vinyl-record labels at `0.90` or above can flag a conflict. Plausible on-topic evidence such as a coin, chart or device label at `0.70` or above can veto it. The original two checks use the same thresholds with topic-specific labels. Ambiguous editorial subjects or inconclusive labels yield no rejection.
 
 ## Deploy in shadow mode
 
@@ -11,13 +18,15 @@ The pilot looks for two conflicts. A Coldcard, hardware-wallet or recovery-seed 
 
    ```dotenv
    STOCK_IMAGE_VISION_MODE=shadow
-   STOCK_IMAGE_VISION_MONTHLY_UNIT_LIMIT=100
-   STOCK_IMAGE_SUBJECT_MODE=shadow
+   STOCK_IMAGE_VISION_SCOPE=stock
+   STOCK_IMAGE_VISION_MONTHLY_UNIT_LIMIT=20
    ```
+
+   The example preserves the 20-unit DEV ceiling. After that limit, uncached crops skip submission. Count those separately from reviewed images. The V2 terminal field `generation_attempts` lists the image providers attempted in order, or `none` when the pipeline skipped generation.
 
 3. Deploy the reviewed `dev` revision and restart DEV through the normal deployment. Record the deployed SHA, image digest and UTC start time. Run the probe in `getnewsapi-dev` with the same `WRITABLE_STATE_DIR=/data` as the publisher and its scheduled jobs. Keep `/data/stock_image_vision.sqlite3` on the persistent volume across restarts and stock-cache cleanups. Publisher and probe share this accounting store.
 
-Shadow preserves the baseline image, credit and fallback. `STOCK_IMAGE_VISION_MODE=enforce` skips candidates on clear conflicts, then continues the existing rescue and fallback chain. Roll back with `STOCK_IMAGE_VISION_MODE=off` and a restart. Keep the independent subject pilot in `shadow`.
+In shadow mode a flagged crop stays eligible. Keep DEV in shadow until a reviewer has evaluated the images and approved enforcement. To return to the original two rescue checks, set `STOCK_IMAGE_VISION_SCOPE=rescue` and restart. To disable Vision, set `STOCK_IMAGE_VISION_MODE=off` and restart.
 
 ## Probe the three published JPEGs
 
@@ -56,17 +65,17 @@ Record the actual Google labels and verdict beside each human judgment. If Visio
 
 ## Review 50 consecutive DEV articles
 
-After the three probes, collect 50 consecutive distinct articles reaching stock selection. Use `article` in `[IMG-V2] image` to define the cohort, including searches with zero results. Join `[IMG-VISION]` decisions, `[IMG-RESCUE]` outcomes, `[IMG-V2] image_terminal` and the final WordPress `featured_media`.
+The three JPEGs exercise the original pilot. To evaluate the broader scope, collect 50 consecutive distinct DEV articles reaching V2 stock selection after deployment. Use `article` in `[IMG-V2] image` to define the cohort, including zero-result searches. Join `[IMG-VISION]` decisions, `[IMG-RESCUE]` outcomes, `[IMG-V2] image_terminal` and the final WordPress `featured_media`.
 
 Report each of the following separately.
 
-- Articles reaching a callback with a supported topic and an otherwise uploadable rescue candidate. Count distinct `article` values in the Vision decisions.
+- Articles with an eligible strict or rescue crop. Count distinct articles overall, then report checks by `route=strict` and `route=rescue`. An article may appear on both routes.
 - Actual Google submissions and cache hits. Count candidate decisions by `status`, and record reserved units and unavailable checks separately from label evidence.
-- Would-rejects, confirmed misses and false rejections. Review the actual candidate image with its headline and lead. Count clear mismatches the labels missed and acceptable photos flagged in shadow. Record checks with unavailable evidence separately, including any clear mismatches among them.
+- Would-rejects, confirmed misses and false rejections. Review the actual image with its headline and lead, including accepted images, and identify acceptable thematic substitutions. Count clear mismatches the labels missed and acceptable photos flagged in shadow. Record checks with unavailable evidence separately.
 - Vision latency, recording `latency_ms` separately for submissions and cache hits. Include median and 95th percentile with their sample sizes.
 - Missing featured images and generation use. Record Grok and OpenAI generation separately, including attempts when available and the final image source. If enforcement is later enabled, track additional generation and its cost separately from Vision.
 
-Review the photos and counts before any manual mode change. Keep DEV in shadow until this review supports enforcement.
+Record the human decision with the reviewed deployment and cohort.
 
 ## Usage and cost
 

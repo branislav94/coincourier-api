@@ -17,6 +17,7 @@ from image_search import emergency, selection
 from image_search.models import DownloadedImage, ImageCandidate, ImageSearchResult
 from image_search.providers.pexels import PexelsProvider
 from image_search.providers.pixabay import PixabayProvider
+from image_search.queries import build_image_queries
 from image_search.subject_policy import article_correlation_id
 from publishing import PublicationArticle, PublicationContext, PublicationImage
 from publishing.wordpress import publisher
@@ -309,7 +310,10 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                         generated=True,
                     )
                     self.assert_relevance_skip(result, article, incident.asset_id, 'relevance_no_subject_match')
-                    self.assertEqual(len(result.queries['pixabay']), 3)
+                    initial_queries = build_image_queries(article)
+                    self.assertEqual(result.queries['pixabay'], initial_queries if relevant_stock else [
+                        *initial_queries, 'cryptocurrency coins',
+                    ])
                     self.assertEqual(result.queries['pixabay'], result.queries['pexels'])
                     self.assertFalse(result.metadata['strict_stock_selected'])
                     self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)

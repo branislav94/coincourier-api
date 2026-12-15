@@ -27,11 +27,20 @@ separate subject checker runs in shadow. Within strict selection, direct
 matches take priority over general illustrations. The original provider
 ordering applies within each class. The existing subject enforcement mode can
 reserve a different coin for rescue. Other stories retain their existing
-strict selection. An image with missing or inaccurate provider metadata
-can still be missed or misclassified. No external vision call was added.
+strict selection.
 
-The emergency phase uses full candidates already observed during strict search, never logs
-or a new provider search. Every candidate independently passes all legal,
+For a crypto story with affirmative relevance enabled, V2 checks the initial
+results across all providers. If the pool lacks a usable direct or thematic
+subject description, each healthy provider can receive one final independent
+query for `cryptocurrency coins`. V2 skips that round if it already ran the
+same query. Look for `[IMG-V2] thematic_stock_query` to identify the round.
+A result still needs a usable description of its depicted subject. A
+contradictory description disqualifies all known deliveries of that asset.
+An empty description disqualifies only that delivery, leaving an accurately
+described alias eligible.
+
+The emergency phase works from full candidates collected during search.
+Every candidate independently passes all legal,
 attribution, public/provider-specific URL, metadata, MIME, size, dimensions and
 orientation checks, even if strict relevance scoring rejected it before those
 checks. Required attribution remains complete and bounded, including applicable
@@ -101,6 +110,9 @@ published photos tagged `stock_relevance=thematic`, and check
 `emergency_cached_finishes` for completions after the attempt cap. These
 counts describe completed article routes. Paid provider retries have separate
 accounting.
+
+For pixel checks on strict and rescue crops, follow the
+[DEV Vision review](GETNEWSAPI_STOCK_IMAGE_VISION.md).
 
 Local fixture verification reproduces Pexels below-threshold safe candidates,
 Pixabay image HTTP 429 failures, Openverse edge denial and no usable Wikimedia
