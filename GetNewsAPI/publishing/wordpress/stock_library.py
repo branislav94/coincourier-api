@@ -1,0 +1,198 @@
+'''Select a previously published, still credited WordPress photo before generation.'''
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+from urllib.parse import urlsplit
+
+from config import (
+    IMAGE_LICENSE_ALLOWLIST, IMAGE_SEARCH_PROVIDERS, PEXELS_ENABLED, PIXABAY_ENABLED,
+    STOCK_IMAGE_SUBJECT_MODE,
+)
+from image_search.emergency import VISION_CONTEXT_MISMATCH, stock_safety_reason
+from image_search.license_policy import ImageLicensePolicy
+from image_search.models import ImageCandidate, ImageSearchResult, StockRescueContext
+from image_search.photo_description import normalize_photo_description, photo_subject_from_tags
+from image_search.rescue_relevance import rescue_relevance_match
+from image_search.selection import group_ranked_candidates
+from image_search.subject_policy import article_correlation_id, subject_rejection_reason
+from repositories.publication import PublicationRepository
+
+from .stock_attachment import load_stock_attachment
+
+
+logger = logging.getLogger(__name__)
+_MAX_ATTACHMENT_CHECKS = 3
+# Never carry the earlier article's query, scores, route or decision into a new publication.
+_STOCK_FIELDS = (
+    'provider', 'asset_id', 'asset_key', 'photo_description', 'subject_text', 'image_url',
+    'image_url_hash', 'canonical_source', 'identity_aliases', 'source_page_url', 'creator_name',
+    'creator_url', 'license_name', 'license_version', 'license_url', 'attribution_text',
+    'content_sha256', 'perceptual_hash', 'width', 'height', 'stock_relevance',
+)
+
+
+@dataclass
+class _Photo:
+    '''One published attachment, with rank zero denoting the most recent use.'''
+
+    media_id: int
+    rank: int
+    candidate: ImageCandidate
+    metadata: dict[str, Any]
+
+
+def _photo(row: dict[str, Any], rank: int) -> _Photo | None:
+    '''Rebuild a provider candidate using the original photo evidence, never the old story.'''
+    raw = row['wp_media_metadata_json']
+    meta = raw if isinstance(raw, dict) else json.loads(raw)
+    if not isinstance(meta, dict):
+        return None
+    provider = meta.get('provider')
+    if provider not in IMAGE_SEARCH_PROVIDERS or not {'pexels': PEXELS_ENABLED, 'pixabay': PIXABAY_ENABLED}.get(provider):
+        return None
+    asset, source, creator = meta['asset_id'], meta['source_page_url'], meta['creator_name']
+    if not re.fullmatch(r'[1-9][0-9]*', asset) or creator.strip().lower() in {
+        '', 'unknown', 'unknown creator', 'n/a', 'none',
+    }:
+        return None
+    if meta['asset_key'] != f'{provider}:{asset}' or not re.search(rf'(?:-|/){asset}/?$', urlsplit(source).path):
+        return None
+    if meta.get('canonical_source') and meta['canonical_source'] != meta['asset_key']:
+        return None
+    aliases = meta.get('identity_aliases', [])
+    if not isinstance(aliases, list) or not all(isinstance(alias, str) for alias in aliases):
+        return None
+    expected = (f'Photo by {creator} on Pexels: {source}' if provider == 'pexels'
+                else f'Image by {creator} on Pixabay: {source}')
+    if any(meta.get(key, expected) != expected for key in ('credit_text', 'provider_attribution_text')):
+        return None
+    if meta['attribution_text'] != expected or not normalize_photo_description(meta['photo_description']):
+        return None
+    if meta.get('final_image_failure') or meta.get('final_image_source', provider) != provider:
+        return None
+    # Older V2 publications stored only the provider-derived public description.
+    subject = meta.get('subject_text') or meta['photo_description']
+    if not isinstance(subject, str):
+        return None
+    description = photo_subject_from_tags(subject) if provider == 'pixabay' else subject
+    if description != meta['photo_description']:
+        return None
+    candidate = ImageCandidate(
+        provider=provider, asset_id=asset, canonical_source=meta.get('canonical_source') or meta['asset_key'],
+        image_url=meta['image_url'], source_page_url=source, creator_name=creator,
+        license_name=meta['license_name'], license_url=meta['license_url'], attribution_text=expected,
+        identity_aliases=aliases, subject_text=subject,
+        photo_description=meta['photo_description'], metadata={'alt': subject},
+        width=meta['width'], height=meta['height'],
+    )
+    if not candidate.width or not candidate.height or candidate.url_hash != meta.get('image_url_hash'):
+        return None
+    return _Photo(row['wp_media_id'], rank, candidate, meta)
+
+
+def _ranked(
+    rows: list[dict[str, Any]], article: dict[str, Any], result: ImageSearchResult,
+    same_origin: Callable[[str], bool],
+) -> list[_Photo]:
+    '''Prefer direct stock and rotate by the most recent use of each linked asset.'''
+    context = result.rescue_context or StockRescueContext()
+    safety = StockRescueContext(
+        article_context=article, license_policy=ImageLicensePolicy(IMAGE_LICENSE_ALLOWLIST),
+    )
+    blocked = {id(e.candidate) for e in context.entries if e.hard_reason in {
+        VISION_CONTEXT_MISMATCH, 'context_mismatch',
+    }}
+    seen: dict[int, _Photo] = {}
+    evidence: list[ImageCandidate] = []
+    photos: dict[int, _Photo] = {}
+    malformed = 0
+    for rank, row in enumerate(rows):
+        try:
+            media_id = row['wp_media_id']
+            if type(media_id) is not int or media_id <= 0 or not same_origin(row.get('wp_post_url') or ''):
+                continue
+            photo = _photo(row, rank)
+            if not photo:
+                continue
+            evidence.append(photo.candidate)
+            if stock_safety_reason(photo.candidate, safety):
+                continue
+            previous = seen.get(media_id)
+            if previous:
+                if previous.candidate.asset_key != photo.candidate.asset_key:
+                    blocked.add(id(previous.candidate))
+                    blocked.add(id(photo.candidate))
+                continue
+            seen[media_id] = photo
+            photos[id(photo.candidate)] = photo
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            malformed += 1
+    if malformed:
+        logger.info('[IMG-LIBRARY] invalid_history_rows=%s', malformed)
+
+    candidates = [photo.candidate for photo in photos.values()]
+    ranked: list[_Photo] = []
+    for group in group_ranked_candidates(candidates, evidence + context.observed):
+        # The same asset can appear under several delivery URLs. A failed CDN
+        # download still permits a verified local copy. Contrary evidence does not.
+        if any(
+            id(c) in blocked or rescue_relevance_match(c, article) == 'relevance_no_subject_match'
+            or subject_rejection_reason(
+                c, article, mode=STOCK_IMAGE_SUBJECT_MODE, route='rescue',
+                correlation=result.article_correlation_id,
+            )
+            for c in group.members
+        ):
+            continue
+        photo = photos[id(group.variants[0])]
+        candidate = photo.candidate
+        match = rescue_relevance_match(candidate, article)
+        if match not in ('direct', 'thematic'):
+            continue
+        photo.metadata = {**photo.metadata, 'stock_relevance': match}
+        ranked.append(photo)
+    return sorted(ranked, key=lambda p: (p.metadata['stock_relevance'] == 'thematic', -p.rank))
+
+
+def reuse_published_stock(
+    article: dict[str, Any], result: ImageSearchResult, *, same_origin: Callable[[str], bool],
+    reject_crop: Callable[[bytes, dict[str, Any]], bool] | None = None,
+) -> tuple[int, dict[str, Any]] | None:
+    '''Reuse an existing attachment without mutating its caption, alt text or publication key.'''
+    correlation = result.article_correlation_id or article_correlation_id(article)
+    try:
+        rows = PublicationRepository().recent_published_stock()
+        choices = _ranked(rows, article, result, same_origin)
+    except Exception as exc:
+        logger.warning('[IMG-LIBRARY] article=%s unavailable error_type=%s', correlation, type(exc).__name__)
+        return None
+    for photo in choices[:_MAX_ATTACHMENT_CHECKS]:
+        crop = load_stock_attachment(photo.media_id, photo.metadata)
+        if not crop:
+            continue
+        meta = {key: photo.metadata[key] for key in _STOCK_FIELDS if key in photo.metadata}
+        meta.update(
+            stock_library_reused=True, prepared_sha256=hashlib.sha256(crop).hexdigest(),
+            credit_text=meta['attribution_text'], provider_attribution_text=meta['attribution_text'],
+            credit_url=meta['source_page_url'], credit_name=meta['creator_name'],
+            provider_asset_id=meta['asset_id'], openai_fallback_used=False,
+        )
+        if reject_crop and reject_crop(crop, meta):
+            continue
+        logger.info(
+            '[IMG-LIBRARY] article=%s selected media_id=%s asset_key=%s relevance=%s',
+            correlation, photo.media_id, photo.candidate.asset_key, meta['stock_relevance'],
+        )
+        return photo.media_id, meta
+    logger.info(
+        '[IMG-LIBRARY] article=%s exhausted rows=%s eligible=%s checks=%s',
+        correlation, len(rows), len(choices), min(len(choices), _MAX_ATTACHMENT_CHECKS),
+    )
+    return None

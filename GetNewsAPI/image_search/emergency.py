@@ -92,7 +92,7 @@ def _public_http_url(value: str) -> bool:
         return False
 
 
-def _hard_safety_reason(candidate: ImageCandidate, context: StockRescueContext) -> str:
+def stock_safety_reason(candidate: ImageCandidate, context: StockRescueContext) -> str:
     '''Apply hard context and safety checks before offering or downloading stock.'''
     context_reason = context_rejection_reason(candidate, context.article_context)
     if context_reason:
@@ -180,6 +180,7 @@ def create_rescue_context(
         if lead:
             retained_context['lead'] = lead
     context = StockRescueContext(
+        observed=list(candidates),
         provider_precedence=provider_precedence, downloader=downloader,
         license_policy=license_policy, article_correlation_id=article_correlation_id,
         local_usage=list(local_usage),
@@ -230,7 +231,7 @@ def create_rescue_context(
         try:
             hard_reason = 'context_mismatch' if root in subject_rejected_groups else ''
             if not hard_reason:
-                hard_reason = _hard_safety_reason(candidate, context)
+                hard_reason = stock_safety_reason(candidate, context)
         except Exception:
             hard_reason = "required_fields"
         if hard_reason:
@@ -408,7 +409,7 @@ def rescue_images(
         candidate = entry.candidate
         key = transport_key(candidate)
         try:
-            reason = _hard_safety_reason(candidate, context) or subject_rejection_reason(
+            reason = stock_safety_reason(candidate, context) or subject_rejection_reason(
                 candidate, context.article_context, mode=STOCK_IMAGE_SUBJECT_MODE,
                 route='rescue', correlation=context.article_correlation_id,
             )

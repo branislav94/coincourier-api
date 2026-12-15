@@ -940,6 +940,7 @@ class ServicePublisher:
         self.reconcile_result = None
         self.publish_result = PublicationResult(success=True, external_id=101)
         self.local_media_valid = False
+        self.validate_shared_stock = Mock(return_value=False)
         self.recovered_media = None
         self.published_images = []
         self.events = []
@@ -1179,6 +1180,89 @@ class PublishingServiceTests(unittest.TestCase):
         self.assertIn("media-wp-meta", adapter.events)
         self.assertIn("media-local", repository.events)
         self.assertEqual(repository.row["wp_media_id"], 79)
+
+    def test_stock_library_retry_keeps_original_media_key_and_local_credit(self) -> None:
+        """Retry with the shared attachment and its saved credit after a failed post."""
+        repository = ServiceRepository()
+        adapter = ServicePublisher()
+        adapter.publish_result = PublicationResult(success=False, error='post failed')
+        metadata = {
+            'stock_library_reused': True, 'attribution_text': 'Photographer', 'prepared_sha256': 'a' * 64,
+        }
+        image_preparer = Mock(return_value=(80, metadata))
+        service = PublishingService(repository, adapter, image_preparer)
+
+        self.assertEqual(service.publish_due(1)['failed'], 1)
+        self.assertEqual(repository.row['wp_media_id'], 80)
+        self.assertEqual(repository.row['wp_media_metadata_json'], metadata)
+        repository.claimed = False
+        adapter.validate_shared_stock.side_effect = publisher.WordPressPublisher().validate_shared_stock
+        adapter.publish_result = PublicationResult(success=True, external_id=101)
+
+        with patch('publishing.wordpress.stock_attachment.load_stock_attachment', return_value=b'crop') as read:
+            self.assertEqual(service.publish_due(1)['succeeded'], 1)
+        read.assert_called_once_with(80, metadata)
+        image_preparer.assert_called_once()
+        self.assertEqual(repository.events.count('media-local'), 1)
+        self.assertNotIn('media-wp-meta', adapter.events)
+        self.assertEqual([image.external_id for image in adapter.published_images], [80, 80])
+        self.assertEqual(adapter.published_images[-1].metadata, metadata)
+
+    def test_invalid_shared_stock_retry_clears_and_selects_again(self) -> None:
+        '''An existing ID cannot bypass a changed credit, missing crop or invalid checksum.'''
+        for digest in (None, 'bad', 'a' * 64):
+            with self.subTest(digest=digest):
+                metadata = {'stock_library_reused': True, 'attribution_text': 'Photographer'}
+                if digest is not None:
+                    metadata['prepared_sha256'] = digest
+                repository = ServiceRepository({**ARTICLE, 'wp_media_id': 80, 'wp_media_metadata_json': metadata})
+                adapter = ServicePublisher()
+                adapter.local_media_valid = True
+                adapter.recovered_media = 80
+                adapter.validate_shared_stock.side_effect = publisher.WordPressPublisher().validate_shared_stock
+                prepare = Mock(return_value=(81, {'provider': 'pexels'}))
+                with (
+                    patch('publishing.wordpress.stock_attachment.load_stock_attachment', return_value=None) as read,
+                    patch.object(repository, 'clear_media', wraps=repository.clear_media) as clear,
+                ):
+                    result = PublishingService(repository, adapter, prepare).publish_due(1)
+                if digest == 'a' * 64:
+                    read.assert_called_once_with(80, metadata)
+                else:
+                    read.assert_not_called()
+                clear.assert_called_once_with(ARTICLE['id'], repository.token)
+                prepare.assert_called_once()
+                self.assertEqual(result['succeeded'], 1)
+                self.assertEqual(repository.row['wp_media_id'], 81)
+                self.assertEqual(adapter.published_images[0].external_id, 81)
+
+    def test_stock_library_lost_claim_prevents_publication(self) -> None:
+        """A failed local save must stop publication without changing the shared key."""
+        repository = ServiceRepository()
+        adapter = ServicePublisher()
+        metadata = {'stock_library_reused': True}
+        service = PublishingService(repository, adapter, Mock(return_value=(80, metadata)))
+        with (
+            patch.object(repository, 'save_media', return_value=False) as save,
+            self.assertLogs('publishing.service', level='ERROR'),
+        ):
+            self.assertEqual(service.publish_due(1)['failed'], 1)
+        save.assert_called_once_with(ARTICLE['id'], repository.token, 80, metadata)
+        self.assertNotIn('media-wp-meta', adapter.events)
+        self.assertEqual(adapter.published_images, [])
+        self.assertTrue(repository.failed)
+
+    def test_only_boolean_true_skips_new_media_key(self) -> None:
+        """Loose truthy markers must not suppress the retry key for a fresh upload."""
+        for marker in (False, None, 1, 'true'):
+            with self.subTest(marker=marker):
+                repository = ServiceRepository()
+                adapter = ServicePublisher()
+                image_preparer = Mock(return_value=(79, {'stock_library_reused': marker}))
+                result = PublishingService(repository, adapter, image_preparer).publish_due(1)
+                self.assertEqual(result['succeeded'], 1)
+                self.assertIn('media-wp-meta', adapter.events)
+                self.assertEqual(repository.row['wp_media_id'], 79)
 
     def test_failed_post_does_not_complete_published_state(self):
         repository = ServiceRepository()

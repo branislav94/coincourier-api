@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from contextlib import closing
 from dataclasses import dataclass
 from typing import Any, Callable, Collection, Mapping
 
@@ -29,6 +30,25 @@ class PublicationRepository:
 
     def __init__(self, connect: Callable[[], Any] | None = None) -> None:
         self._connect = connect or (lambda: mysql.connector.connect(**DB_CONFIG))
+
+    def recent_published_stock(self, *, limit: int = 400) -> list[dict[str, Any]]:
+        '''Return recent published media pointers and their original metadata for stock validation.'''
+        if type(limit) is not int:
+            raise ValueError('published stock history limit must be an integer')
+        if limit <= 0:
+            return []
+        with closing(self._connect()) as conn, closing(conn.cursor(dictionary=True)) as cursor:
+            cursor.execute(
+                '''
+                SELECT wp_media_id, wp_post_id, wp_post_url, wp_media_metadata_json
+                FROM rich_crpytonews
+                WHERE published = 1 AND wp_post_id > 0 AND wp_media_id > 0
+                ORDER BY COALESCE(published_at, wp_post_created_at, insertDate) DESC, id DESC
+                LIMIT %s
+                ''',
+                (min(limit, 400),),
+            )
+            return cursor.fetchall()
 
     def claim_next(
         self,

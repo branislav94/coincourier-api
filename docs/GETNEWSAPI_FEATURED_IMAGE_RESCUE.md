@@ -21,6 +21,10 @@ price chart could misrepresent XRP trading and a photo of a curlew on a fence
 has no connection to the story. Neither qualifies. Credits, search queries
 and a photographer's URL cannot establish a match.
 
+Taproot transactions, addresses and wallets identify Bitcoin. A report about
+Ledger and Taproot users can therefore reuse a Bitcoin coin photo. A ledger
+alone or a botanical taproot supplies no crypto evidence.
+
 The relevance flag defaults to false. When enabled, it checks above-threshold
 V2 stock for crypto stories as well as emergency stock, including when the
 separate subject checker runs in shadow. Within strict selection, direct
@@ -122,10 +126,34 @@ Additional fixtures cover a strict budget of zero and a consumed strict budget:
 observed fresh stock meeting its threshold is rescued as Tier 0, uploaded and recorded
 through the normal publication path, with no generated-image calls.
 
+## Reuse published WordPress stock
+
+DEV opts in with `IMAGE_STOCK_LIBRARY_REUSE_ENABLED=true` (default `false`).
+This step requires V2 hybrid/stock routing, enabled emergency rescue and a
+positive rescue limit. After strict and emergency stock fail, the publisher
+checks up to 400 recent published rows with WordPress post and media IDs.
+
+Only enabled Pexels and Pixabay sources qualify. Original featured-media
+metadata must support the license, attribution and relevance to the new
+article. Conflicting descriptions and known subject mismatches remain
+disqualifying. Direct matches rank ahead of thematic illustrations. Each
+class favors the least recently used photo.
+
+The publisher verifies up to three attachments with read-only requests to
+the exact configured WordPress origin. Eligible Vision checks log
+`route=library`. On success the new post uses the existing media ID. The
+publisher leaves the original attachment, credits and media publication key
+intact. Look for `[IMG-LIBRARY]` and `stock_library_reused=True`.
+
+Older rows record the provider download hash only. For these, the first
+reuse checks the WordPress attachment, description, credit and actual JPEG
+dimensions, then saves the crop hash. Newly prepared images and subsequent
+reuses require the recorded crop hash to match when available.
+
 ## Final generated-image phase
 
 `IMAGE_REQUIRE_FEATURED_IMAGE=true` defaults on. For V2 hybrid/stock routing, once
-the bounded emergency phase completes without featured media, the final chain
+all enabled stock stages finish without featured media, the final chain
 tries Grok and then the existing OpenAI image helper. Both existing image models
 and preparation paths remain unchanged. This final requirement selects that
 chain even when normal optional-generation settings would disable it; explicit
@@ -137,8 +165,8 @@ blocks normal generation. The separate `final_generation_rescue_allowed` flag
 can become true only after emergency completion, including an empty safe pool,
 a configured zero attempt limit, or an explicitly disabled emergency phase.
 Setting `IMAGE_REQUIRE_FEATURED_IMAGE=false` restores the normal generation gate
-after emergency stock. Failed stock metadata never becomes featured media;
-remaining candidates are tried before this final policy is considered.
+after the enabled stock stages. The publisher skips invalid stock metadata
+and tries the remaining candidates before considering generation.
 
 A V2 stock-route image can still be absent if safe stock fails and both generated
 providers fail/unavailable, or WordPress media upload fails. This produces an
@@ -150,12 +178,13 @@ fail-closed metadata behavior, including possible publication without media.
 
 ## Next DEV verification
 
-These are operator instructions only; this checkout has not changed runtime
-configuration, deployed code, contacted DEV, or published a post. Add explicitly:
+Verify the DEV API uses these settings.
 
 ```dotenv
 IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED=true
+IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE=true
 IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT=10
+IMAGE_STOCK_LIBRARY_REUSE_ENABLED=true
 IMAGE_REQUIRE_FEATURED_IMAGE=true
 ```
 
@@ -165,11 +194,11 @@ Retain `IMAGE_SEARCH_ENGINE=v2`, provider order
 `IMAGE_GENERATION_ON_PROVIDER_ERROR=false`, with all current thresholds, models,
 dimensions, license rules and reuse settings. Restart through the existing DEV
 release process after the approved code/config update. Capture the correlated
-strict provider summaries, `[IMG-RESCUE]` outcomes, `[IMG-V2] image_terminal` and
-post's actual `featured_media`, complete credits and usage recording. Generation
-without emergency completion is a failure; generation after completed emergency
-is the intended final policy. A successful safe-stock rescue must make zero
-generated-image calls.
+strict provider summaries, `[IMG-RESCUE]`, `[IMG-LIBRARY]` and
+`[IMG-V2] image_terminal` for each article. For reused media, compare the
+new post's `featured_media` with the original media ID and verify unchanged
+credits and publication key. Require `generation_attempts=none` whenever
+stock succeeds. Grok is the last resort after all enabled stock stages fail.
 
 Openverse identification and Bearer checks remain unverified from the same DEV
 egress. Use the opt-in procedure in

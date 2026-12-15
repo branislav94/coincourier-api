@@ -318,20 +318,25 @@ class PublishingService:
         media_id = _optional_int(row.get("wp_media_id"))
         metadata = _metadata_from_row(row)
 
-        if media_id is not None and self.publisher.external_media_exists(media_id):
-            logger.info(
-                "[WP-PUBLISH] rich_article_id=%s wp_media_id=%s state=reuse-media-local",
-                rich_id,
-                media_id,
-            )
-            return PublicationImage(external_id=media_id, metadata=metadata)
+        shared = media_id is not None and metadata.get('stock_library_reused') is True
         if media_id is not None:
+            valid = (
+                self.publisher.validate_shared_stock(media_id, metadata)
+                if shared else self.publisher.external_media_exists(media_id)
+            )
+            if valid:
+                logger.info(
+                    '[WP-PUBLISH] rich_article_id=%s wp_media_id=%s state=reuse-media-local',
+                    rich_id,
+                    media_id,
+                )
+                return PublicationImage(external_id=media_id, metadata=metadata)
             if not self.repository.clear_media(rich_id, claim.token):
                 raise RuntimeError("publication claim ownership was lost while clearing stale media")
-            media_id = None
             metadata = {}
 
-        recovered_media_id = self.publisher.find_external_media(publication_key)
+        # Shared stock has no attachment key for this article. Select again if it changed.
+        recovered_media_id = None if shared else self.publisher.find_external_media(publication_key)
         if recovered_media_id is not None:
             if not self.repository.save_media(
                 rich_id,
@@ -352,10 +357,12 @@ class PublishingService:
             return None
 
         external_error: Exception | None = None
-        try:
-            self.publisher.persist_external_media_identity(uploaded_id, publication_key)
-        except Exception as exc:
-            external_error = exc
+        # A shared attachment's WordPress retry key belongs to its original publication.
+        if uploaded_metadata.get('stock_library_reused') is not True:
+            try:
+                self.publisher.persist_external_media_identity(uploaded_id, publication_key)
+            except Exception as exc:
+                external_error = exc
         local_saved = self.repository.save_media(
             rich_id,
             claim.token,
