@@ -58,6 +58,23 @@ class ThematicStockQueryTests(unittest.TestCase):
                 local_usage=[], recent_wp_usage=[], global_candidate_limit=limit,
             )
 
+    def test_staking_token_sale_uses_thematic_query_without_accepting_an_eth_chart(self) -> None:
+        '''Replay DEV #7302 with a healthy provider and no exact stock illustration.'''
+        article = {
+            'title': 'Bit Digital Repays Galaxy Loan With LsETH Sale',
+            'seo_focus': 'Bit Digital Galaxy loan repayment',
+            'full_text': 'The company repaid its loan by selling 32,275.5 LsETH.',
+        }
+        queries = build_image_queries(article)
+        chart = photo('pexels', '100', 'Ethereum price chart', 0.99)
+        illustration = photo('pexels', '101', 'Ethereum coin', 0.84)
+        provider = QueryProvider('pexels', {queries[0]: [chart], THEMATIC_QUERY: [illustration]})
+        result = self.search([provider], article=article)
+        self.assertEqual(provider.calls, [*queries, THEMATIC_QUERY])
+        self.assertIs(result.candidate, illustration)
+        self.assertEqual(illustration.metadata['stock_relevance'], 'thematic')
+        self.assertEqual(self.downloader.calls, [('pexels', illustration.usable_url)])
+
     def test_new_healthy_results_share_the_existing_strict_gates_and_statistics(self) -> None:
         queries = build_image_queries(ARTICLE)
         small = photo('pexels', '10', 'Bitcoin coin')

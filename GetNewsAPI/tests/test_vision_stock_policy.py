@@ -18,6 +18,16 @@ class StockVisionPolicyTests(unittest.TestCase):
             self.fail(f'Expected a supported story: {article!r}')
         return rule
 
+    def test_liquid_staking_tickers_require_a_whole_word(self) -> None:
+        '''The published loan headline qualifies without treating ordinary loans as crypto.'''
+        for name in ('LsETH', 'stETH', 'wstETH', 'cbETH'):
+            with self.subTest(name=name):
+                rule = self.rule_for({'title': f'Bit Digital Repays Galaxy Loan With {name} Sale'})
+                self.assertIsNone(rule((('Ethereum', 0.97),)))
+                self.assertEqual(rule((('Curlew', 0.96),)), 'wildlife_bird')
+        self.assertIsNone(build_stock_vision_rule({'title': 'Bit Digital repays loan through asset sale'}))
+        self.assertIsNone(build_stock_vision_rule({'title': 'Hospital buys stethoscopes with loan proceeds'}))
+
     def test_strong_unrelated_pixels_on_a_crypto_story(self) -> None:
         '''Specific labels cross the rejection threshold at 0.90.'''
         rule = self.rule_for({'title': 'XRP trading volumes rise'})

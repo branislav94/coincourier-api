@@ -477,6 +477,31 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                 self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
                 result.generation.assert_not_called()
 
+    def test_dev_7302_lseth_loan_repayment_uses_thematic_stock_before_grok(self) -> None:
+        '''Replay the DEV headline and lead with reconstructed, offline provider results.'''
+        article = identity_review_article(
+            7302, 'Bit Digital Repays Galaxy Loan With LsETH Sale',
+            'Bit Digital repaid its Galaxy Digital loan by selling 32,275.5 LsETH at an average price of $1,549 per token.',
+        )
+        article['hashtags'] = ''
+        eth_chart = pexels_photo(73021, 'Ethereum price chart on an ETH/USDT trading screen')
+        bird = pexels_photo(73022, 'A curlew wading along a muddy shore')
+        for currency, score in (('Ethereum', 0.80), ('Bitcoin', 0.60)):
+            with self.subTest(currency=currency):
+                coin = pexels_photo(73023, f'A physical {currency} coin on a desk')
+                result = self.publish_fixture(
+                    article, photos=(eth_chart, bird, coin),
+                    scores={'pexels:73021': 0.99, 'pexels:73022': 0.98, 'pexels:73023': score},
+                    generated=True,
+                )
+                self.assertEqual(result.strict.rejection_counts.get('relevance_no_subject_match'), 2)
+                self.assertEqual(result.metadata['strict_stock_selected'], score >= 0.72)
+                self.assertEqual(result.metadata['stock_relevance'], 'thematic')
+                self.assertEqual(result.downloads, [('pexels:73023', coin['src']['large2x'])])
+                self.assertEqual(result.media_details['alt_text'], coin['alt'])
+                self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
+                result.generation.assert_not_called()
+
     def test_noncrypto_story_keeps_existing_strict_selection_despite_unrelated_crypto_tags(self) -> None:
         '''A crypto tag inherited from the site cannot turn every article into a crypto story.'''
         article = identity_review_article(
