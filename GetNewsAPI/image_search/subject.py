@@ -11,6 +11,7 @@ from .queries import MARKET_TERMS, normalize_terms
 
 _ASSET_ALIASES = {
     'bitcoin': {'bitcoin', 'btc'},
+    'bitcoin cash': {'bch'},
     'ethereum': {'ethereum', 'eth'},
     # Liquid staking tokens can share a thematic illustration with ETH,
     # but a price chart for one instrument must not stand in for another.
@@ -174,6 +175,8 @@ def subject_article_headline(article: dict[str, Any]) -> str:
 
 
 def _assets(text: str, *, tickers: frozenset[str] = frozenset()) -> set[str]:
+    '''Resolve distinct ticker phrases before individual names, preserving explicit comparisons.'''
+    text = re.sub(r'\bbitcoin cash\b', 'BCH', text, flags=re.I)
     words = re.findall(r'[a-z0-9]+', text.lower())
     terms = set(words)
     uppercase = {ticker.lower() for ticker in _TICKER.findall(text)}
@@ -307,18 +310,15 @@ def assess_subject(
     article: dict[str, Any], candidate: SubjectCandidate, *, route: str = 'strict',
 ) -> SubjectAssessment:
     '''Return a rejection only when the descriptive evidence supports a conflict.'''
-    if route in ('strict', 'rescue'):
-        from .topic_relevance import descriptive_text
+    from .topic_relevance import conflicting_asset, depicted_assets, descriptive_text, primary_story_assets
 
-        image = descriptive_text(candidate.subject_text, creator_name=getattr(candidate, 'creator_name', ''))
-    else:
-        image = _visible_text(candidate.subject_text, limit=1200)
+    image = descriptive_text(candidate.subject_text, creator_name=getattr(candidate, 'creator_name', ''))
     if not image:
         return SubjectAssessment()
     headline = subject_article_headline(article)
     lead = subject_article_lead(article)
     tickers = frozenset(normalize_terms(str(article.get('tickers') or '')))
-    article_assets = primary_article_assets(article)
+    article_assets = primary_story_assets(article)
     crypto_headline = bool(set(normalize_terms(headline)) & STRONG_CRYPTO_CONTEXT or _CROSS_CHAIN.search(headline))
     if route == 'rescue' and _RACING_WATERCRAFT.search(image):
         story = f'{headline} {lead}'
@@ -340,11 +340,16 @@ def assess_subject(
     if not article_assets and not crypto_headline:
         return SubjectAssessment()
 
-    image_assets = _assets(image)
-    if article_assets & image_assets or _shared_named_entity(f'{headline} {lead}', image):
-        return SubjectAssessment()
     article_subject = _subject_label(article_assets)
+    public = descriptive_text(
+        getattr(candidate, 'photo_description', ''), creator_name=getattr(candidate, 'creator_name', ''),
+    )
+    if conflict := conflicting_asset(article_assets, image, public):
+        return SubjectAssessment('asset_mismatch', article_subject, _subject_label(conflict))
+    image_assets = depicted_assets(image)
     if article_assets and image_assets:
+        if article_assets & image_assets:
+            return SubjectAssessment()
         if route == 'rescue':
             from .topic_relevance import crypto_image_match
 
@@ -352,6 +357,8 @@ def assess_subject(
                 return SubjectAssessment()
         return SubjectAssessment('asset_mismatch', article_subject, _subject_label(image_assets))
 
+    if _shared_named_entity(f'{headline} {lead}', image):
+        return SubjectAssessment()
     image_subjects = _literal_subjects(image)
     if image_subjects and not image_subjects & _literal_subjects(f'{headline} {lead}'):
         return SubjectAssessment('unrelated_subject', article_subject, _subject_label(image_subjects))

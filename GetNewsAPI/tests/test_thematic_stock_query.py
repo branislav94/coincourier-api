@@ -77,12 +77,12 @@ class ThematicStockQueryTests(unittest.TestCase):
 
     def test_new_healthy_results_share_the_existing_strict_gates_and_statistics(self) -> None:
         queries = build_image_queries(ARTICLE)
-        small = photo('pexels', '10', 'Bitcoin coin')
+        small = photo('pexels', '10', 'Cryptocurrency coin')
         small.width = 200
         wrong = photo('pexels', '20', 'EUR/USD candlestick chart')
         no_license = photo('pexels', '30', 'Ethereum coin')
         no_license.license_url = ''
-        good = photo('pexels', '40', 'Bitcoin coin')
+        good = photo('pexels', '40', 'Cryptocurrency coin')
         healthy = QueryProvider('pexels', {queries[0]: [small], THEMATIC_QUERY: [wrong, no_license, good]})
         unavailable = QueryProvider('pixabay', {queries[0]: None})
         with self.assertLogs(selection.logger, level='INFO') as logs:
@@ -102,7 +102,7 @@ class ThematicStockQueryTests(unittest.TestCase):
 
     def test_rescuable_result_from_any_provider_suppresses_extra_queries_for_all(self) -> None:
         queries = build_image_queries(ARTICLE)
-        good = photo('pixabay', '5', 'Bitcoin coin', score=0.2)
+        good = photo('pixabay', '5', 'Cryptocurrency coin', score=0.2)
         providers = [QueryProvider('pexels', {}), QueryProvider('pixabay', {queries[0]: [good]})]
         result = self.search(providers)
         self.assertEqual([p.calls for p in providers], [queries, queries])
@@ -113,8 +113,8 @@ class ThematicStockQueryTests(unittest.TestCase):
     def test_final_query_does_not_reintroduce_an_alias_of_a_rejected_photo(self) -> None:
         queries = build_image_queries(ARTICLE)
         original = photo('pexels', '17', 'Curlew wading at the edge of a pond')
-        mislabeled = photo('pexels', '17', 'Bitcoin coin', score=0.99)
-        good = photo('pexels', '18', 'Ethereum cryptocurrency coin')
+        mislabeled = photo('pexels', '17', 'Cryptocurrency coin', score=0.99)
+        good = photo('pexels', '18', 'Blockchain network diagram')
         provider = QueryProvider('pexels', {queries[0]: [original], THEMATIC_QUERY: [mislabeled, good]})
         result = self.search([provider])
         self.assertEqual(provider.calls, [*queries, THEMATIC_QUERY])
@@ -145,7 +145,7 @@ class ThematicStockQueryTests(unittest.TestCase):
         self.assertIn('status=403', result.provider_failures['pexels'])
 
     def test_extra_search_respects_existing_download_budget(self) -> None:
-        good = photo('pexels', '4', 'Bitcoin coin')
+        good = photo('pexels', '4', 'Cryptocurrency coin')
         provider = QueryProvider('pexels', {THEMATIC_QUERY: [good]})
         result = self.search([provider], limit=0)
         self.assertIsNone(result.candidate)

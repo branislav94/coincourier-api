@@ -74,7 +74,7 @@ class StockLibraryPublishingTests(unittest.TestCase):
             self.enterContext(patch.object(module, 'IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True))
         self.provider = FixtureProvider('pexels')
         direct, self.direct_crop = _published_photo(701, 'Bitcoin', 'navy')
-        thematic, self.thematic_crop = _published_photo(702, 'Ethereum', 'yellow')
+        thematic, self.thematic_crop = _published_photo(702, 'Cryptocurrency', 'yellow')
         self.history = self.enterContext(patch.object(
             PublicationRepository, 'recent_published_stock', return_value=[direct, thematic],
         ))
@@ -82,7 +82,7 @@ class StockLibraryPublishingTests(unittest.TestCase):
             stock_library, 'load_stock_attachment', side_effect=self._load_crop,
         ))
         self.google = self.enterContext(patch.object(vision.requests, 'post'))
-        self.google.side_effect = [google_response(('Curlew', 0.98)), google_response(('Ethereum', 0.94))]
+        self.google.side_effect = [google_response(('Curlew', 0.98)), google_response(('Cryptocurrency', 0.94))]
         self.generate = self.enterContext(patch.object(publisher, '_generated_image_content', return_value=None))
         self.upload = self.enterContext(patch.object(publisher, 'upload_media'))
         self.details = self.enterContext(patch.object(publisher, 'set_media_details'))

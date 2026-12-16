@@ -4,8 +4,9 @@
 
 V2 hybrid/stock routing first searches for fresh stock at the configured
 provider thresholds. If strict selection cannot supply usable featured media,
-the publisher tries stock already collected by search. V1 and explicit
-source-only/generated-only routes retain their existing behavior.
+the publisher tries stock already collected by search. The existing V1
+subject mode also checks for a conflicting foreground asset. Explicit
+source-only and generated-only routes retain their existing behavior.
 
 ```dotenv
 IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED=true
@@ -16,28 +17,32 @@ IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT=10
 With these settings, a crypto story can use either a direct depiction or a
 recognizable crypto illustration. The headline and opening text establish the
 story topic. The provider's description establishes what the image depicts.
-For example, an XRP price story can use a neutral Bitcoin coin. A Bitcoin
-price chart could misrepresent XRP trading and a photo of a curlew on a fence
-has no connection to the story. Neither qualifies. Credits, search queries
-and a photographer's URL cannot establish a match.
+For example, an XRP price story can use a neutral cryptocurrency illustration.
+A Bitcoin coin or chart would identify a different asset. The foreground
+description and public alt text can each rule out a photo even if a later tag
+names XRP. Explicit comparisons can use either subject. ETH imagery can
+illustrate a liquid staking token, but the chart must identify the correct
+instrument. Credits, search queries and photographer URLs supply no evidence.
 
 Taproot transactions, addresses and wallets identify Bitcoin. A report about
 Ledger and Taproot users can therefore reuse a Bitcoin coin photo. A ledger
 alone or a botanical taproot supplies no crypto evidence.
 
-The relevance flag defaults to false. When enabled, it checks above-threshold
-V2 stock for crypto stories as well as emergency stock, including when the
-separate subject checker runs in shadow. Within strict selection, direct
-matches take priority over general illustrations. The original provider
-ordering applies within each class. The existing subject enforcement mode can
-reserve a different coin for rescue. Other stories retain their existing
-strict selection.
+The relevance flag defaults to false. When enabled, every strict V2 selection
+and emergency rescue needs a direct or thematic match, including for stories
+without a recognized crypto topic. Published stock is always rechecked.
+The separate subject checker can remain in shadow. Direct matches take
+priority over general illustrations within strict selection. The original
+provider ordering applies within each class.
 
-For a crypto story with affirmative relevance enabled, V2 checks the initial
-results across all providers. If the pool lacks a usable direct or thematic
-subject description, each healthy provider can receive one final independent
-query for `cryptocurrency coins`. V2 skips that round if it already ran the
-same query. Look for `[IMG-V2] thematic_stock_query` to identify the round.
+If initial results lack usable evidence, each healthy provider can receive
+one final query. Broad crypto stories use `cryptocurrency coins`. Wallet
+software, technical updates and corporate events use targeted searches for a
+hardware wallet, blockchain diagram or company logo. These stories require
+evidence specific to the event, named subject or reported asset. Generic
+handshakes and office scenes alone are insufficient. V2 skips the extra
+round when it lacks a suitable query or already sent it. Look for
+`[IMG-V2] thematic_stock_query` to identify the round.
 A result still needs a usable description of its depicted subject. A
 contradictory description disqualifies all known deliveries of that asset.
 An empty description disqualifies only that delivery, leaving an accurately

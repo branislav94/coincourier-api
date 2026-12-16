@@ -26,7 +26,7 @@ from .emergency import (
     mark_soft_rejection, remember_download, validation_outcome,
 )
 from .provider import ImageSearchProvider, ProviderUnavailable
-from .queries import build_image_queries
+from .queries import STOPWORDS, build_image_queries
 from .registry import build_provider_registry
 from .reuse import (
     PHASH_REUSE_DISTANCE,
@@ -40,12 +40,29 @@ from .reuse import (
 from .scoring import rank_candidates, score_candidate
 from .context import context_rejection_reason
 from .rescue_relevance import rescue_relevance_match
+from .subject import subject_article_headline
 from .subject_policy import article_correlation_id, rejected_subject_assets
-from .topic_relevance import crypto_story
+from .topic_relevance import crypto_story, specific_stock_topic
 
 
 logger = logging.getLogger(__name__)
 _THEMATIC_QUERY = 'cryptocurrency coins'
+
+
+def _fallback_query(article: dict) -> str:
+    '''Spend the existing final query on subjects that can actually qualify.'''
+    event = specific_stock_topic(article)
+    if event == 'wallet':
+        return 'cryptocurrency hardware wallet'
+    if event == 'corporate':
+        # A company logo or headquarters can qualify where generic coins cannot.
+        for name in re.findall(r'\b[A-Z][a-zA-Z0-9]{2,}\b', subject_article_headline(article)):
+            if name.lower() not in STOPWORDS | {'crypto', 'new', 'spac', 'ipo', 'bitcoin', 'ethereum'}:
+                return f'{name.lower()} logo'
+        return ''
+    if not crypto_story(article):
+        return ''
+    return 'blockchain network diagram' if event == 'technical' else _THEMATIC_QUERY
 
 
 def _reject(
@@ -228,14 +245,15 @@ def search_images(
     if not provider_list:
         failures["registry"] = "no image search providers are enabled"
     policy = license_policy or ImageLicensePolicy(IMAGE_LICENSE_ALLOWLIST)
-    check_relevance = IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE and crypto_story(article)
+    check_relevance = IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE
+    fallback_query = _fallback_query(article) if check_relevance else ''
     matches: dict[int, str] = {}
     with ThreadPoolExecutor(max_workers=max(1, min(3, len(provider_list)))) as executor:
         for thematic_round in (False, True):
             round_providers = provider_list
             round_queries = queries
             if thematic_round:
-                if not check_relevance or _THEMATIC_QUERY in queries:
+                if not fallback_query or fallback_query in queries:
                     break
                 # Low-scoring and recently used photos can still win rescue.
                 initial = [candidate for candidates in collected.values() for candidate in candidates]
@@ -252,10 +270,10 @@ def search_images(
                 round_providers = [provider for provider in provider_list if provider.provider_name not in failures]
                 if not round_providers:
                     break
-                round_queries = [_THEMATIC_QUERY]
+                round_queries = [fallback_query]
                 logger.info(
                     '[IMG-V2] thematic_stock_query article=%s query=%r providers=%s',
-                    correlation, _THEMATIC_QUERY, [provider.provider_name for provider in round_providers],
+                    correlation, fallback_query, [provider.provider_name for provider in round_providers],
                 )
             futures = {
                 executor.submit(_collect_provider_candidates, provider, round_queries): provider
@@ -290,7 +308,7 @@ def search_images(
     rejection_counts: Counter[str] = Counter()
     ordered: list[ImageCandidate] = []
     observed = [candidate for name in provider_names for candidate in collected.get(name, [])]
-    # Scores include query and provenance metadata. For crypto stories, confirm
+    # Scores include query and provenance metadata. When relevance is required, confirm
     # what each photo depicts before a high score can send it to WordPress.
     subject_rejected = rejected_subject_assets(
         observed, article, mode=STOCK_IMAGE_SUBJECT_MODE, route='strict', correlation=correlation,
@@ -310,8 +328,8 @@ def search_images(
                 provider_stats[provider_name]["above_threshold"] += 1
                 reason = _metadata_rejection(candidate, policy)
                 match = matches.get(id(candidate))
-                if not reason and match and match not in ('direct', 'thematic'):
-                    reason = match
+                if not reason and check_relevance and match not in ('direct', 'thematic'):
+                    reason = match or 'relevance_no_subject_match'
             if reason:
                 _reject(candidate, reason, rejection_counts, provider_stats, correlation)
                 continue

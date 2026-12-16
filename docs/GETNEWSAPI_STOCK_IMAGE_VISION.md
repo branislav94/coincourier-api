@@ -7,7 +7,9 @@ CoinCourier evaluates the headline and lead locally. For an eligible V2 stock ca
 | `rescue` (default) | The original two checks on emergency stock. A hardware-wallet or recovery-seed story can conflict with a dandelion photo. A financial-record or record ETF-flow story can conflict with a vinyl record. |
 | `stock` | Otherwise uploadable strict and emergency stock crops for crypto stories and the original pilot topics. |
 
-A Bitcoin coin can illustrate an XRP story. A Bitcoin price chart presents data about a different asset, and a curlew on a fence is unrelated. Source descriptions can identify a different chart ticker. Google labels may leave the ticker unresolved.
+With stock scope, a single explicit asset label at or above `0.90` can flag a different single-asset story. For example, a Bitcoin label on an XRP story produces `asset_mismatch`. Generic coin or finance labels cannot cancel that conflict. A second named asset at or above `0.70` makes the evidence ambiguous. Related ETH staking tokens count as one family for this check. Provider checks still apply independently.
+
+The stock rule looks for contradictions. An abstention leaves the candidate eligible. Inspect `evidence` on `[IMG-VISION]` to distinguish matching or mixed assets, ambiguous stories, missing labels, counterevidence, weak confidence and unsupported label combinations. Use `status` and `reason` for skipped checks or provider errors. Shadow mode only records what enforcement would reject.
 
 For a crypto story, specific bird, fox, produce-market, botanical or vinyl-record labels at `0.90` or above can flag a conflict. Plausible on-topic evidence such as a coin, chart or device label at `0.70` or above can veto it. The original two checks use the same thresholds with topic-specific labels. Ambiguous editorial subjects or inconclusive labels yield no rejection.
 

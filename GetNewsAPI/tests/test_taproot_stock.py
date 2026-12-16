@@ -56,7 +56,7 @@ class TaprootStockTests(unittest.TestCase):
         article.update(hashtags='', category='Security', seo_focus='Ledger Taproot randomness flaw')
         chart = fixtures.pexels_photo(73201, 'Ethereum price chart on an ETH/USDT trading screen')
         bird = fixtures.pexels_photo(73202, 'A wild curlew on a fence')
-        for currency, match in (('Bitcoin', 'direct'), ('Ethereum', 'thematic')):
+        for currency, match in (('Bitcoin', 'direct'), ('cryptocurrency', 'thematic')):
             with self.subTest(currency=currency):
                 coin = fixtures.pexels_photo(73203, f'A physical {currency} coin on a desk')
                 result = fixtures.EmergencyRescueRelevancePublicationTests().publish_fixture(
