@@ -14,15 +14,20 @@ from publishing.wordpress import stock_library as library
 from .test_featured_image_rescue import ARTICLE, stock
 
 
-def _row(media: int, description: str = 'Bitcoin coin', **fields: Any) -> dict[str, Any]:
+def _row(
+    media: int, description: str = 'Bitcoin coin', *, provider: str = 'pexels', **fields: Any,
+) -> dict[str, Any]:
     '''Model a V2 publication saved before crop hashes were introduced.'''
-    photo = stock('pexels', str(media), 0.94)
+    photo = stock(provider, str(media), 0.94)
+    credit = f'Photo by {photo.creator_name} on Pexels: {photo.source_page_url}'
+    if provider == 'pixabay':
+        credit = f'Image by {photo.creator_name} on Pixabay: {photo.source_page_url}'
     metadata = {
         'provider': photo.provider, 'asset_id': photo.asset_id, 'asset_key': photo.asset_key,
         'photo_description': description, 'image_url': photo.usable_url, 'image_url_hash': photo.url_hash,
         'creator_name': photo.creator_name, 'source_page_url': photo.source_page_url,
         'license_url': photo.license_url, 'license_name': photo.license_name,
-        'attribution_text': f'Photo by {photo.creator_name} on Pexels: {photo.source_page_url}',
+        'attribution_text': credit,
         'width': 1600, 'height': 900, 'query': 'Bitcoin', 'score': 0.94, **fields,
     }
     return {
@@ -41,22 +46,45 @@ class StockLibraryTests(unittest.TestCase):
 
     def _select(
         self, *rows: dict[str, Any], context: StockRescueContext | None = None,
+        article: dict[str, Any] | None = None,
     ) -> tuple[int, dict[str, Any]] | None:
         '''Ask for the best matching published attachment on the current site.'''
         self.history.return_value = list(rows)
         return library.reuse_published_stock(
-            ARTICLE, ImageSearchResult(rescue_context=context),
+            ARTICLE if article is None else article, ImageSearchResult(rescue_context=context),
             same_origin=lambda url: url.startswith('https://dev.example/'),
         )
 
     def test_direct_then_least_recent_last_use_per_asset(self) -> None:
         '''A recent repeat outranks neither an older direct match nor its own last use.'''
-        selected = self._select(_row(1), _row(2), _row(1), _row(3, 'Ethereum coin'))
+        selected = self._select(_row(1), _row(2), _row(1), _row(3, 'Cryptocurrency coin'))
         self.assertIsNotNone(selected)
         assert selected is not None
         self.assertEqual(selected[0], 2)
         self.assertEqual(selected[1]['stock_relevance'], 'direct')
         self.read.assert_called_once()
+
+    def test_bitmine_rejects_bitcoin_despite_old_direct_grade_and_secondary_eth_tag(self) -> None:
+        '''Reassess the original Pixabay tags before reading an existing attachment.'''
+        article = {'title': 'BitMine reports 6.1 million ETH in its Ethereum treasury'}
+        bitcoin = _row(
+            21, 'bitcoin', provider='pixabay', subject_text='bitcoin, cryptocurrency, eth, ethereum',
+            stock_relevance='direct',
+        )
+        ethereum = _row(22, 'Ethereum coin')
+        self.assertIsNone(self._select(bitcoin, article=article))
+        self.read.assert_not_called()
+        # The older Bitcoin row would win the rotation if both still ranked as direct.
+        selected = self._select(ethereum, bitcoin, article=article)
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        media_id, metadata = selected
+        self.assertEqual(media_id, 22)
+        self.assertTrue(metadata['stock_library_reused'])
+        self.assertEqual(metadata['stock_relevance'], 'direct')
+        self.assertEqual(metadata['credit_text'], json.loads(ethereum['wp_media_metadata_json'])['attribution_text'])
+        self.read.assert_called_once()
+        self.assertEqual(self.read.call_args.args[0], 22)
 
     def test_legacy_row_seeds_crop_hash_without_the_previous_decision(self) -> None:
         '''Use the original credit while excluding the previous search and failure telemetry.'''

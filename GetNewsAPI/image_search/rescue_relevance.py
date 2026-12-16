@@ -9,7 +9,8 @@ from .models import ImageCandidate
 from .queries import MARKET_TERMS
 from .subject import depicts_wild_bird, subject_article_headline, subject_article_lead
 from .topic_relevance import (
-    crypto_image_match, crypto_story, depicts_primary_asset, descriptive_text, misleading_asset_chart,
+    conflicting_asset, crypto_image_match, crypto_story, depicts_primary_asset, descriptive_text,
+    misleading_asset_chart, primary_story_assets, specific_stock_topic,
 )
 
 
@@ -56,6 +57,14 @@ _MINING = re.compile(r"\b(?:mining|mines?|miners?)\b", re.I)
 _FARMERS_MARKET = re.compile(r"\bfarmer(?:s['’]?|['’]s)?\s+markets?\b", re.I)
 _WALLET_DEVICE = re.compile(r"\bhardware wallets?\b", re.I)
 _WALLET_STORY = re.compile(r"\b(?:hardware wallets?|cold wallets?|cold[ -]storage)\b", re.I)
+_TECHNICAL_ILLUSTRATION = re.compile(
+    r'\b(?:blockchain (?:network )?diagrams?|cryptographic (?:keys?|signatures?)|'
+    r'(?:digital signature|public key|encryption) (?:diagram|illustration))\b', re.I,
+)
+_GENERIC_SCENE = re.compile(
+    r'\b(?:hand[ -]?shakes?|shaking hands|people in (?:a |an )?(?:meeting|office)|'
+    r'(?:man|woman|people|traders?) (?:drinking|watching|looking at))\b', re.I,
+)
 
 
 def _shares_named_subject(story: str, description: str) -> bool:
@@ -84,11 +93,15 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
 
     headline, lead = subject_article_headline(article), subject_article_lead(article)
     story = f'{headline} {lead}'
-    if misleading_asset_chart(article, description) or (
+    public = descriptive_text(candidate.photo_description, creator_name=candidate.creator_name)
+    if conflicting_asset(primary_story_assets(article), description, public) or misleading_asset_chart(article, description) or (
         crypto_story(article) and depicts_wild_bird(description) and not depicts_wild_bird(story)
     ):
         return 'relevance_no_subject_match'
 
+    event = specific_stock_topic(article)
+    if _GENERIC_SCENE.search(description) and not _GENERIC_SCENE.search(story):
+        return 'relevance_no_subject_match'
     topic_match = crypto_image_match(article, description)
     if topic_match and depicts_primary_asset(article, description):
         return 'direct'
@@ -107,8 +120,12 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
         return 'direct'
     if _FARMERS_MARKET.search(story) and _FARMERS_MARKET.search(description):
         return 'direct'
-    if _WALLET_STORY.search(story) and _WALLET_DEVICE.search(description):
+    if (_WALLET_STORY.search(story) or event == 'wallet') and _WALLET_DEVICE.search(description):
         return 'direct'
+    if event:
+        if event == 'technical' and crypto_story(article) and _TECHNICAL_ILLUSTRATION.search(description):
+            return 'thematic'
+        return 'relevance_no_subject_match'
     return 'thematic' if topic_match else 'relevance_no_subject_match'
 
 

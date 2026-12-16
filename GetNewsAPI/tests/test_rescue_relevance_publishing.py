@@ -311,8 +311,9 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                     )
                     self.assert_relevance_skip(result, article, incident.asset_id, 'relevance_no_subject_match')
                     initial_queries = build_image_queries(article)
+                    fallback = 'blockchain network diagram' if incident.post_id == 10572 else 'cryptocurrency coins'
                     self.assertEqual(result.queries['pixabay'], initial_queries if relevant_stock else [
-                        *initial_queries, 'cryptocurrency coins',
+                        *initial_queries, fallback,
                     ])
                     self.assertEqual(result.queries['pixabay'], result.queries['pexels'])
                     self.assertFalse(result.metadata['strict_stock_selected'])
@@ -439,12 +440,12 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
     def test_direct_asset_beats_higher_scoring_cross_provider_thematic_image_at_each_stage(self) -> None:
         '''Prefer the named asset within strict selection and within the same rescue reuse tier.'''
         article = identity_review_article(11401, 'XRP exchange updates its reserves', 'The company disclosed its XRP reserves.')
-        bitcoin = pexels_photo(11402, 'A hand holding a gold Bitcoin coin')
+        illustration = pexels_photo(11402, 'A hand holding a cryptocurrency coin')
         xrp = pixabay_hit(11403, 'XRP coin, cryptocurrency')
-        for strict, btc_score, xrp_score in ((True, 0.99, 0.80), (False, 0.68, 0.48)):
+        for strict, illustration_score, xrp_score in ((True, 0.99, 0.80), (False, 0.68, 0.48)):
             with self.subTest(strict=strict):
                 result = self.publish_fixture(
-                    article, photos=(bitcoin,), hits=(xrp,), scores={'pexels:11402': btc_score, 'pixabay:11403': xrp_score},
+                    article, photos=(illustration,), hits=(xrp,), scores={'pexels:11402': illustration_score, 'pixabay:11403': xrp_score},
                 )
                 self.assertEqual(result.metadata['strict_stock_selected'], strict)
                 self.assertEqual(result.metadata['emergency_selected'], not strict)
@@ -455,13 +456,13 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                 self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
                 result.generation.assert_not_called()
 
-    def test_bitcoin_illustration_for_xrp_beats_wrong_data_and_generic_high_scoring_photos(self) -> None:
+    def test_neutral_illustration_for_xrp_beats_wrong_data_and_generic_high_scoring_photos(self) -> None:
         '''Never spend a download or generation on the absence of an exact coin illustration.'''
         article = identity_review_article(11410, 'XRP drops in a market selloff', 'XRP fell below its weekly low.')
         wrong = pexels_photo(11411, 'Bitcoin trading screen with a BTC/USDT price chart')
         incidental = pexels_photo(11412, 'Pigeon perched on a fence. Tags: blockchain, crypto')
         generic = pexels_photo(11413, 'Several people sitting at a table in an office')
-        neutral = pexels_photo(11414, 'A gold Bitcoin coin beside a laptop')
+        neutral = pexels_photo(11414, 'A gold cryptocurrency coin beside a laptop')
         for score in (0.80, 0.45):
             with self.subTest(score=score):
                 result = self.publish_fixture(
@@ -486,7 +487,7 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
         article['hashtags'] = ''
         eth_chart = pexels_photo(73021, 'Ethereum price chart on an ETH/USDT trading screen')
         bird = pexels_photo(73022, 'A curlew wading along a muddy shore')
-        for currency, score in (('Ethereum', 0.80), ('Bitcoin', 0.60)):
+        for currency, score in (('Ethereum', 0.80), ('cryptocurrency', 0.60)):
             with self.subTest(currency=currency):
                 coin = pexels_photo(73023, f'A physical {currency} coin on a desk')
                 result = self.publish_fixture(
@@ -502,17 +503,22 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
                 self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
                 result.generation.assert_not_called()
 
-    def test_noncrypto_story_keeps_existing_strict_selection_despite_unrelated_crypto_tags(self) -> None:
-        '''A crypto tag inherited from the site cannot turn every article into a crypto story.'''
+    def test_noncrypto_story_requires_evidence_without_adding_a_crypto_search(self) -> None:
+        '''Neither site tags nor a high score justify skipping the strict evidence check.'''
         article = identity_review_article(
-            11420, 'Museum opens a coastal photography exhibit', 'The exhibit features local maritime history.',
+            11420, 'Maritime Museum opens a coastal photography exhibit', 'The exhibit features local maritime history.',
         )
         article['hashtags'] = '#Bitcoin'
         coast = pexels_photo(11421, 'Fishing boats moored alongside a stone quay')
-        result = self.publish_fixture(article, photos=(coast,), scores={'pexels:11421': 0.90})
+        museum = pexels_photo(11422, 'Maritime Museum building overlooking the water')
+        result = self.publish_fixture(
+            article, photos=(coast, museum), scores={'pexels:11421': 0.98, 'pexels:11422': 0.90},
+        )
         self.assertTrue(result.metadata['strict_stock_selected'])
-        self.assertEqual(result.downloads, [('pexels:11421', coast['src']['large2x'])])
-        self.assertEqual(result.media_details['alt_text'], coast['alt'])
+        self.assertEqual(result.metadata['stock_relevance'], 'direct')
+        self.assertEqual(result.downloads, [('pexels:11422', museum['src']['large2x'])])
+        self.assertEqual(result.media_details['alt_text'], museum['alt'])
+        self.assertEqual(result.queries['pexels'], build_image_queries(article))
         result.generation.assert_not_called()
 
     def test_real_subject_examples_rescue_without_generating_an_image(self) -> None:

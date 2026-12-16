@@ -4,12 +4,21 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
 from .subject import subject_article_headline, subject_article_lead
-from .topic_relevance import crypto_story
+from .topic_relevance import asset_family, crypto_story, primary_story_assets
 
 
+_Labels = tuple[tuple[str, float], ...]
+# Use exact names and unambiguous aliases. A bare "sol" or "ada" can denote other subjects.
+_ASSET_LABELS = {
+    'bitcoin': 'bitcoin', 'btc': 'bitcoin', 'bitcoin cash': 'bitcoin cash', 'bch': 'bitcoin cash',
+    'ethereum': 'ethereum', 'eth': 'ethereum',
+    'solana': 'solana', 'xrp': 'xrp', 'litecoin': 'litecoin', 'dogecoin': 'dogecoin',
+    'cardano': 'cardano', 'lseth': 'lseth', 'steth': 'steth', 'wsteth': 'wsteth', 'cbeth': 'cbeth',
+}
 _HARDWARE_TOPIC = re.compile(
     r'\b(?:coldcard|hardware wallets?|recovery seeds?|seed phrases?|wallet seeds?)\b'
 )
@@ -110,33 +119,67 @@ def build_vision_conflict_rule(topic: str) -> Callable[[tuple[tuple[str, float],
     return evaluate
 
 
-def build_stock_vision_rule(article: dict[str, Any]) -> Callable[[tuple[tuple[str, float], ...]], str | None] | None:
+@dataclass(frozen=True)
+class StockVisionRule:
+    '''Retain the conflict-only callback while exposing the evidence behind each stock decision.'''
+
+    assess: Callable[[_Labels], tuple[str | None, str]]
+
+    def __call__(self, labels: _Labels) -> str | None:
+        '''Return only a supported contradiction to callers checking eligibility.'''
+        return self.assess(labels)[0]
+
+
+def build_stock_vision_rule(article: dict[str, Any]) -> StockVisionRule | None:
     '''Choose a conservative pixel-label check for an eligible strict or rescue stock candidate.'''
-    topic = classify_vision_topic(article)
-    is_crypto = crypto_story(article)
+    subject = {'title': subject_article_headline(article), 'lead': subject_article_lead(article)}
+    topic = classify_vision_topic(subject)
+    is_crypto = crypto_story(subject)
     if topic == 'mixed_topic' or (topic is None and not is_crypto):
         return None
 
-    story = _words(f'{subject_article_headline(article)} {subject_article_lead(article)}')
+    story = _words(' '.join(subject.values()))
     if _OTHER_STOCK_TOPIC.search(story) or _BOTANICAL_TOPIC.search(story) or _VINYL_TOPIC.search(story):
         return None
 
     # Outside crypto stories retain only the specific conflict supported by the pilot.
     pilot_rule = build_vision_conflict_rule(topic) if topic is not None and not is_crypto else None
     fox_logo_story = 'metamask' in story.split()
+    expected = asset_family(primary_story_assets(subject)) if is_crypto else set()
 
-    def evaluate(labels: tuple[tuple[str, float], ...]) -> str | None:
-        '''Abstain on plausible crypto illustrations and uncertain or generic labels.'''
+    def evaluate(labels: _Labels) -> tuple[str | None, str]:
+        '''Generic finance labels can veto a wildlife conflict but cannot resolve a wrong asset.'''
+        if not labels:
+            return None, 'no_usable_labels'
         normalized = tuple((_words(label), score) for label, score in labels)
+        named = [
+            (asset, score) for label, score in normalized
+            if (asset := _ASSET_LABELS.get(re.sub(r' (?:coin|logo|symbol|token)$', '', label)))
+        ]
+        visible = asset_family({asset for asset, score in named if score >= 0.70})
+        if visible:
+            if len(visible) > 1:
+                return None, 'mixed_assets'
+            if len(expected) != 1:
+                return None, 'ambiguous_subject'
+            if expected & visible:
+                return None, 'matching_asset'
+            if any(score >= 0.90 for _, score in named):
+                return 'asset_mismatch', 'single_asset_conflict'
+            return None, 'below_threshold'
         if any(label in _STOCK_COUNTEREVIDENCE and score >= 0.70 for label, score in normalized):
-            return None
+            return None, 'counterevidence'
         if pilot_rule is not None:
-            return pilot_rule(labels)
+            return pilot_rule(labels), 'pilot_rule'
+        weak = bool(named)
         for reason, conflicts in _STOCK_CONFLICTS.items():
             if reason == 'wildlife_fox' and fox_logo_story:
                 continue
-            if any(label in conflicts and score >= 0.90 for label, score in normalized):
-                return reason
-        return None
+            for label, score in normalized:
+                if label in conflicts:
+                    if score >= 0.90:
+                        return reason, 'subject_conflict'
+                    weak = True
+        return None, 'below_threshold' if weak else 'no_matching_rule'
 
-    return evaluate
+    return StockVisionRule(evaluate)

@@ -21,7 +21,7 @@ import requests
 from image_search import emergency, selection, vision
 from image_search.models import DownloadedImage
 from image_search.subject_policy import article_correlation_id
-from image_search.vision_policy import build_vision_conflict_rule, classify_vision_topic
+from image_search.vision_policy import build_stock_vision_rule, build_vision_conflict_rule, classify_vision_topic
 from publishing import PublicationArticle, PublicationContext, PublicationImage
 from publishing.wordpress import publisher
 import vision_label_probe
@@ -213,7 +213,7 @@ class VisionPublishingTests(unittest.TestCase):
             self.assertIn(field, decisions[0])
 
     def test_stock_enforcement_skips_aliases_and_keeps_thematic_rescue_over_generation(self) -> None:
-        '''Reject the whole mislabeled asset and allow a Bitcoin illustration on an XRP story.'''
+        '''Reject the whole mislabeled asset and allow neutral crypto imagery on an XRP story.'''
         self.enable_stock_review()
         first = rescue_fixtures.stock('pixabay', '7929733', 0.95)
         alternate = rescue_fixtures.stock('pixabay', '23', 0.92)
@@ -222,12 +222,12 @@ class VisionPublishingTests(unittest.TestCase):
             item.subject_text = 'XRP coin'
             item.canonical_source = first.canonical_source
         second = rescue_fixtures.stock('pexels', '707', 0.65)
-        second.subject_text = 'Bitcoin coin'
+        second.subject_text = 'Cryptocurrency coins'
         with self.assertLogs(level='INFO') as logs:
             metadata, http, wp, generation, downloads, events = self.publish_fixture(
                 [(first, 'green'), (alternate, 'red'), (rescue_alias, 'yellow'), (second, 'orange')],
                 article={**rescue_fixtures.ARTICLE, 'title': 'XRP drops in a market selloff'},
-                responses=[google_response(('Bird', 0.98)), google_response(('Bitcoin', 0.93))],
+                responses=[google_response(('Bird', 0.98)), google_response(('Coin', 0.93))],
             )
         self.assertEqual(downloads.calls, [first.usable_url, second.usable_url])
         self.assertEqual(http.call_count, 2)
@@ -236,7 +236,10 @@ class VisionPublishingTests(unittest.TestCase):
         self.assertEqual(metadata['stock_relevance'], 'thematic')
         self.assertEqual(wp.call_args_list[1].kwargs['json']['caption'], second.attribution_text)
         generation.assert_not_called()
-        self.assertTrue(any('decision=abstain' in line and 'route=rescue' in line for line in logs.output))
+        self.assertTrue(any(
+            'decision=abstain' in line and 'route=rescue' in line and 'evidence=counterevidence' in line
+            for line in logs.output
+        ))
 
     def test_stock_review_shares_two_submission_ceiling_across_stages(self) -> None:
         '''Two strict conflicts cannot spend more units in rescue or discard uncertain stock.'''
@@ -643,6 +646,23 @@ class VisionClientTests(unittest.TestCase):
         self.assertEqual(first.labels, repeat.labels)
         self.assertEqual((repeat.status, repeat.units_reserved), ("cache_hit", 0))
         self.assertEqual((different.reason, different.units_reserved), ("monthly_limit", 0))
+
+    def test_stock_conflict_observes_shadow_and_reuses_labels_across_articles(self) -> None:
+        '''A BTC crop can conflict with an ETH story without spending again or vetoing in shadow.'''
+        eth = build_stock_vision_rule({'title': 'BitMine reports 6.1 million ETH'})
+        btc = build_stock_vision_rule({'title': 'Bitcoin holdings increase'})
+        response = google_response(('Bitcoin', 0.97), ('Cryptocurrency', 0.92), ('Coin', 0.91))
+        with patch.object(vision.requests, 'post', return_value=response) as http:
+            shadow = self.check(mode='shadow', rule=eth, limit=1).check(self.image)
+            matched = self.check(mode='enforce', rule=btc, limit=1).check(self.image)
+            enforced = self.check(mode='enforce', rule=eth, limit=1).check(self.image)
+        http.assert_called_once()
+        self.assertEqual((shadow.decision, shadow.reason), ('would_reject', 'asset_mismatch'))
+        self.assertFalse(shadow.rejected)
+        self.assertEqual((matched.decision, matched.evidence), ('abstain', 'matching_asset'))
+        self.assertTrue(enforced.rejected)
+        self.assertEqual((shadow.units_reserved, matched.units_reserved, enforced.units_reserved), (1, 0, 0))
+        self.assertEqual((matched.status, enforced.status), ('cache_hit', 'cache_hit'))
 
     def test_evidence_eviction_does_not_reset_monthly_spend(self):
         second_image = fixture_jpeg("blue")

@@ -23,6 +23,8 @@ import requests
 from PIL import Image
 from urllib3.exceptions import ReadTimeoutError
 
+from .vision_policy import StockVisionRule
+
 
 logger = logging.getLogger(__name__)
 
@@ -250,6 +252,7 @@ class VisionDecision:
     latency_ms: int
     checked_at_utc: str
     labels: Labels = ()
+    evidence: str = '-'
 
     @property
     def rejected(self) -> bool:
@@ -261,11 +264,11 @@ class VisionDecision:
         logger.log(
             level,
             "[IMG-VISION] at_utc=%s article=%s provider=%s asset_id=%s mode=%s decision=%s "
-            'reason=%s status=%s units_reserved=%s latency_ms=%d route=%s labels=%s',
+            'reason=%s status=%s units_reserved=%s latency_ms=%d route=%s evidence=%s labels=%s',
             self.checked_at_utc, _log_identifier(correlation), _log_identifier(provider),
             _log_identifier(asset_id), self.mode, self.decision, self.reason, self.status,
             self.units_reserved if self.units_reserved is not None else "unknown",
-            self.latency_ms, route, json.dumps(self.labels, separators=(',', ':')),
+            self.latency_ms, route, self.evidence, json.dumps(self.labels, separators=(',', ':')),
         )
 
 
@@ -297,13 +300,14 @@ class VisionCheck:
 
     def check(self, prepared_bytes: bytes, *, provider: str = "", asset_id: str = "") -> VisionDecision:
         started_at = time.monotonic()
+        evidence = '-'
 
         def finish(
             reason: str, *, decision: str = "skipped", status: str = "skipped", labels: Labels = (),
         ) -> VisionDecision:
             return VisionDecision(
                 mode=self.mode, decision=decision, reason=reason, status=status,
-                units_reserved=int(status == "submitted"), labels=labels,
+                units_reserved=int(status == "submitted"), labels=labels, evidence=evidence,
                 latency_ms=round((time.monotonic() - started_at) * 1000),
                 checked_at_utc=_utc_now().isoformat(timespec="milliseconds"),
             )
@@ -358,7 +362,10 @@ class VisionCheck:
             if error:
                 return finish(error, decision="abstain", status="submitted")
 
-        conflict = self.conflict_rule(labels)
+        if isinstance(self.conflict_rule, StockVisionRule):
+            conflict, evidence = self.conflict_rule.assess(labels)
+        else:
+            conflict = self.conflict_rule(labels)
         if not conflict:
             return finish("insufficient_evidence", decision="abstain", status=acquisition.status, labels=labels)
         if self.mode == "shadow":

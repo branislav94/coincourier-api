@@ -419,7 +419,7 @@ def rescue_images(
             hard_fail_transport(context, candidate, reason)
             continue
         if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE or cached_finish:
-            match = rescue_relevance_match(candidate, context.article_context)
+            match = rescue_relevance_match(candidate, context.article_context) or 'relevance_no_subject_match'
             if match not in ('direct', 'thematic'):
                 if match == 'relevance_no_description':
                     # Another record for this URL may describe the same asset.

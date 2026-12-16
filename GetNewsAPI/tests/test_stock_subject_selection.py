@@ -327,8 +327,8 @@ class StockSubjectSelectionTests(unittest.TestCase):
                 self.assertEqual(context.candidate_groups[id(described)], context.candidate_groups[id(sparse)])
                 self.assertEqual([entry.candidate for entry in context.entries], expected)
 
-    def test_audit_mismatches_remain_blocked_except_for_thematic_coin_illustrations_in_rescue(self) -> None:
-        '''Keep off-topic scenes and wrong-asset data out while retaining illustrative stock.'''
+    def test_audit_mismatches_remain_blocked_in_strict_and_rescue(self) -> None:
+        '''Keep off-topic scenes and wrong-asset illustrations out of both routes.'''
         for example in MISMATCHES:
             asset_id = example.wordpress_id + 10000
             for provider_name, fixture in (
@@ -342,20 +342,15 @@ class StockSubjectSelectionTests(unittest.TestCase):
                     with subject_mode('enforce'), self.assertLogs(level='INFO') as logs:
                         strict = select(article, providers, downloads)
                         rescued = emergency.rescue_images(strict, enabled=True)
-                    thematic = example.wordpress_id == 8588
                     self.assertIsNone(strict.candidate)
-                    if thematic:
-                        self.assertEqual(rescued.candidate.asset_key, f'{provider_name}:{asset_id}')
-                        self.assertEqual(downloads.calls, [f'{provider_name}:{asset_id}'])
-                    else:
-                        self.assertIsNone(rescued.candidate)
-                        self.assertEqual(downloads.calls, [])
-                        self.assertEqual(strict.rescue_context.entries, [])
+                    self.assertIsNone(rescued.candidate)
+                    self.assertEqual(downloads.calls, [])
+                    self.assertEqual(strict.rescue_context.entries, [])
                     self.assertEqual(strict.rejection_counts, {'context_mismatch': 1})
                     self.assertEqual(strict.provider_stats[provider_name]['normalized'], 1)
                     self.assertTrue(rescued.emergency_summary['emergency_completed'])
                     reason = 'asset_mismatch' if example.wordpress_id in {8588, 8615, 8659} else 'unrelated_subject'
-                    for route in (('strict',) if thematic else ('strict', 'rescue')):
+                    for route in ('strict', 'rescue'):
                         self.assertTrue(any(
                             '[IMG-SUBJECT]' in line and f'article={strict.article_correlation_id}' in line
                             and f'provider={provider_name} asset_id={asset_id} route={route}' in line
@@ -368,7 +363,7 @@ class StockSubjectSelectionTests(unittest.TestCase):
                         baseline = select(article, providers, downloads)
                     self.assertEqual(baseline.candidate.asset_key, f'{provider_name}:{asset_id}')
 
-    def test_bird_cannot_bypass_enforcement_but_a_bitcoin_coin_can_illustrate_an_altcoin(self) -> None:
+    def test_bird_and_bitcoin_cannot_bypass_enforcement_for_xrp(self) -> None:
         '''Verify route ordering and actual stock downloads under the recommended settings.'''
         article = {'title': 'XRP exchange updates wallet security', 'lead': 'The exchange moved XRP reserves.'}
         bird = pexels_photo(21201, 'A bird standing on a fence. Tags: crypto, Bitcoin')
@@ -383,10 +378,9 @@ class StockSubjectSelectionTests(unittest.TestCase):
                 downloads = FixtureDownloads()
                 strict = select(article, providers, downloads)
                 result = emergency.rescue_images(strict, enabled=True, limit=1)
-                expected = 'pexels:21203' if include_exact else 'pexels:21202'
                 self.assertEqual(strict.candidate is not None, include_exact)
-                self.assertEqual(result.candidate.asset_key, expected)
-                self.assertEqual(downloads.calls, [expected])
+                self.assertIs(result.candidate, strict.candidate)
+                self.assertEqual(downloads.calls, ['pexels:21203'] if include_exact else [])
 
     def test_literal_bird_evidence_preserves_matching_stories_and_brand_symbols(self) -> None:
         '''Only reject a bird photo when it conflicts with the primary story.'''

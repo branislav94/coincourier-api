@@ -2,16 +2,15 @@
 from __future__ import annotations
 
 import unittest
-from collections.abc import Callable
 from typing import Any
 
-from image_search.vision_policy import build_stock_vision_rule, build_vision_conflict_rule
+from image_search.vision_policy import StockVisionRule, build_stock_vision_rule, build_vision_conflict_rule
 
 
 class StockVisionPolicyTests(unittest.TestCase):
     '''Use synthetic Google labels, separate from live-provider observations.'''
 
-    def rule_for(self, article: dict[str, Any]) -> Callable[[tuple[tuple[str, float], ...]], str | None]:
+    def rule_for(self, article: dict[str, Any]) -> StockVisionRule:
         '''Require a supported story and return its selected rule.'''
         rule = build_stock_vision_rule(article)
         if rule is None:
@@ -47,9 +46,41 @@ class StockVisionPolicyTests(unittest.TestCase):
             with self.subTest(label=label):
                 self.assertIsNone(rule((('Curlew', 0.99), (label, 0.70))))
         self.assertEqual(rule((('Curlew', 0.99), ('Coin', 0.69))), 'wildlife_bird')
-        self.assertIsNone(rule((('Bitcoin', 0.99),)))
+        self.assertIsNone(rule((('Cryptocurrency', 0.99),)))
         self.assertIsNone(rule((('market', 0.99), ('plant', 0.99), ('animal', 0.99), ('record', 0.99))))
         self.assertIsNone(rule(()))
+
+    def test_single_named_asset_conflicts_require_specific_high_confidence_labels(self) -> None:
+        '''A generic coin label cannot undo an explicit mismatch or establish one by itself.'''
+        for headline, label in (
+            ('BitMine reports 6.1 million ETH', 'Bitcoin'),
+            ('Bitcoin ETF sets inflow record', 'Ethereum logo'),
+            ('Solana mainnet upgrade', 'Bitcoin coin'),
+            ('XRP trading volumes rise', 'Solana'),
+        ):
+            with self.subTest(headline=headline):
+                rule = self.rule_for({'title': headline})
+                self.assertEqual(rule(((label, 0.90), ('Coin', 0.99))), 'asset_mismatch')
+                self.assertIsNone(rule(((label, 0.899),)))
+                self.assertIsNone(rule((('Coin', 0.99), ('Finance', 0.99))))
+                self.assertIsNone(rule((('Bitcoin mining equipment', 0.99),)))
+
+    def test_abstentions_distinguish_context_counterevidence_and_uncertainty(self) -> None:
+        '''Do not treat ambiguous stories, mixed crops or weak labels as hard contradictions.'''
+        rule = self.rule_for({'title': 'BitMine reports 6.1 million ETH', 'tickers': 'BTC'})
+        for labels, evidence in (
+            ((), 'no_usable_labels'),
+            ((('Ethereum', 0.70), ('Bitcoin', 0.99)), 'mixed_assets'),
+            ((('Ethereum', 0.91),), 'matching_asset'),
+            ((('Coin', 0.92), ('Curlew', 0.97)), 'counterevidence'),
+            ((('Bitcoin', 0.89),), 'below_threshold'),
+            ((('Curlew', 0.89),), 'below_threshold'),
+            ((('Handshake', 0.99),), 'no_matching_rule'),
+        ):
+            with self.subTest(labels=labels):
+                self.assertEqual(rule.assess(labels), (None, evidence))
+        for headline in ('BTC versus ETH', 'Crypto markets rally'):
+            self.assertEqual(self.rule_for({'title': headline}).assess((('XRP', 0.99),)), (None, 'ambiguous_subject'))
 
     def test_mixed_editorial_subjects_abstain_before_google(self) -> None:
         '''Headline or visible lead may legitimately establish the otherwise unrelated subject.'''
