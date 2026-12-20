@@ -122,7 +122,9 @@ class RescueWatercraftSubjectTests(unittest.TestCase):
 
         adapter = publisher.WordPressPublisher()
         with ExitStack() as stack:
+            stack.enter_context(patch.object(publisher.PublicationRepository, 'recent_published_stock', return_value=[]))
             for name, value in {
+                'IMAGE_STOCK_LIBRARY_REUSE_ENABLED': True,
                 'IMAGE_SEARCH_ENGINE': 'v2', 'IMAGE_SOURCE_MODE': 'stock',
                 'IMAGE_SOURCE_PRIORITY': 'stock_first', 'USE_SOURCE_IMAGES': False,
                 'PRIMARY_IMAGE_PROVIDER': 'grok', 'IMAGE_FALLBACK_PROVIDER': 'openai',

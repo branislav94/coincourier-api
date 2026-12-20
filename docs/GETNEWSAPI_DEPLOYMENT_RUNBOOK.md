@@ -74,7 +74,9 @@ IMAGE_SOURCE_PRIORITY=stock_first
 IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED=true
 IMAGE_GENERATION_ON_PROVIDER_ERROR=false
 IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED=true
+IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE=true
 IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT=10
+IMAGE_STOCK_LIBRARY_REUSE_ENABLED=true
 IMAGE_REQUIRE_FEATURED_IMAGE=true
 STOCK_IMAGE_REUSE_WINDOW_DAYS=20
 STOCK_IMAGE_REUSE_CHECK_WP_HISTORY=true
@@ -102,9 +104,10 @@ normal generation. After strict stock fails, the separate emergency phase uses
 only observed hard-safe candidates within its own budget: fresh deliveries
 meeting their thresholds but not attempted by strict search are Tier 0, ahead of score/reuse tiers
 1–4. Exact strict attempts are tracked explicitly; failed URLs remain excluded.
-If that
-phase completes without featured media, `IMAGE_REQUIRE_FEATURED_IMAGE=true`
-permits final Grok then OpenAI rescue, including after provider failures.
+After rescue, check the configured WordPress library for reusable stock.
+Automatic V2 generation requires confirmed exhaustion of all three stages.
+A provider failure blocks generation. If no required image is available,
+the publisher stops before creating the post.
 Required-credit persistence failure rejects that delivery and advances to other
 stock candidates before final generation. See the exact tiers, hard exclusions,
 remaining failure conditions and V1 scope in
@@ -113,8 +116,10 @@ remaining failure conditions and V1 scope in
 Capture the reviewed commit/image digest, trial window, article cohort and exact
 non-secret settings. Retain correlated `provider_summary` and `terminal` logs,
 including provider failures, rejection reasons, selected provider/asset,
-`all_available_providers_exhausted`, `search_budget_exhausted`, and
-`generation_allowed`, plus emergency and final policy fields in `image_terminal`.
+`all_available_providers_exhausted` and `search_budget_exhausted`. In
+`image_terminal` verify `stock_search_exhausted`, `emergency_exhausted`,
+`stock_library_status`, `generation_blocked_reason`, `generation_attempts`
+and `generation_succeeded`.
 Join these with final upload/attribution and publication
 outcomes; a selector success alone does not prove an image was published.
 
@@ -128,8 +133,7 @@ for the same measurement window where available.
 
 Stop the DEV trial on publication failures, missing required credits, unsupported
 licenses, reuse outside the documented emergency tiers, or generation before
-emergency completion. Final-policy generation after non-exhaustion is expected
-only with `final_generation_rescue_allowed=true`. The
+confirmed exhaustion of strict, emergency and published stock. The
 DEV rollback is `IMAGE_SEARCH_ENGINE=v1` followed by a process restart; retain
 the persistent image-usage history. Do not tune thresholds, reuse windows or
 queries to conceal a failed acceptance result.

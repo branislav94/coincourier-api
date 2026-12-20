@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
+from .queries import university_research
 from .subject import (
     _ASSET_COMPARISON, _SECONDARY_CONTEXT, _assets, _visible_text, depicts_wild_bird,
     primary_article_assets, subject_article_headline, subject_article_lead,
@@ -30,9 +31,15 @@ _ASSET_CONTEXT = re.compile(
 _WALLET_SOFTWARE = re.compile(
     r'\bledger\b.{0,60}\b(?:os|firmware|hardware wallets?|nano [sx]|signing|schnorr)\b', re.I,
 )
+_WALLET_BREACH = re.compile(
+    r'\b(?:wallet (?:drains?|drainers?|hacks?|exploits?)|data (?:was |is )?'
+    r'(?:breach(?:es)?|leaks?|leaked|exposure|exposed)|phishing|'
+    r'(?:exposes?|leaks?|exposed|leaked) (?:\w+ ){0,4}(?:data|records))\b', re.I,
+)
+_LEDGER_DEVICE = re.compile(r'(?<!xrp )(?<!distributed )(?<!accounting )\bledger\b(?!\s+(?:entries|books))', re.I)
 _CORPORATE_EVENT = re.compile(
     r'\b(?:spac|sponsors?(?:hip)?|mergers?|acquisitions?|takeovers?|ipo|initial public offering|'
-    r'bankruptcy|share (?:repurchases?|buybacks?)|board appointments?)\b', re.I,
+    r'bankruptcy|share (?:repurchases?|buybacks?)|board appointments?|preferred (?:stock|shares?)|STRC)\b', re.I,
 )
 _TECHNICAL_EVENT = re.compile(
     r'\b(?:post[ -]quantum (?:signatures?|signing|transactions?|security|cryptography|implementation)|'
@@ -52,9 +59,18 @@ _VISUAL_NOUN = (
 )
 _DEPICTION = re.compile(rf'\b{_VISUAL_NOUN}\b', re.I)
 _ASSET_CHART = re.compile(
-    r'\b(?:charts?|graphs?|candlesticks?|tickers?|trading (?:screens?|pairs?)|'
+    r'\b(?:charts?|graphs?|candlesticks?|tickers?|trading (?:screens?|pairs?|dashboards?|terminals?)|'
     r'(?:up(?:ward)?|down(?:ward)?|ascending|descending) arrows?)\b|\b\w{2,12}/\w{2,12}\b',
     re.I,
+)
+# A quote currency is not the subject of a trading pair. Do not split
+# staking tokens (e.g. stETH) or prose such as "holds BTC".
+_TRADING_PAIR = re.compile(
+    r'\b([A-Z0-9]{2,10}?)(?:\s*[/_-]\s*(?:BTC|ETH|USD[TC]?|EUR|GBP)|USD[TC]?)\b', re.I,
+)
+_DATA_GRAPHIC = re.compile(r'\b(?:market cap(?:italization)?|price targets?|\d+(?:\.\d+)?%)|\$\s*\d', re.I)
+_FOREGROUND_COIN = re.compile(
+    r'\b(?:coins?|tokens?)\s+(?:beside|around|next to|in front of|against|on)\b', re.I,
 )
 _LABELED_CHART = re.compile(
     r'\b([A-Z]{2,8})/[A-Z]{2,8}\b|\b([A-Z]{2,8}) (?=(?i:(?:(?:stock|price|trading) )*(?:chart|graph)))'
@@ -103,8 +119,15 @@ def crypto_story(article: dict[str, Any]) -> bool:
 def specific_stock_topic(article: dict[str, Any]) -> str:
     '''Identify events for which a generic crypto illustration has little editorial value.'''
     story = _story_text(article)
-    if _WALLET_SOFTWARE.search(story):
+    if university_research(subject_article_headline(article)):
+        return 'research'
+    if _WALLET_SOFTWARE.search(story) and _LEDGER_DEVICE.search(story):
         return 'wallet'
+    if _WALLET_BREACH.search(story):
+        if _LEDGER_DEVICE.search(story):
+            return 'wallet'
+        if crypto_story(article) or re.search(r'\bwallets?\b', story, re.I):
+            return 'security'
     if _CORPORATE_EVENT.search(story):
         return 'corporate'
     if _TECHNICAL_EVENT.search(story):
@@ -114,6 +137,7 @@ def specific_stock_topic(article: dict[str, Any]) -> str:
 
 def _named_assets(text: str, *, article: bool = False) -> set[str]:
     '''Resolve ambiguous project labels only when the surrounding text establishes their crypto sense.'''
+    text = _TRADING_PAIR.sub(lambda pair: pair[1].upper() + ' token', text)
     assets = _assets(re.sub(r'\bbitcoins\b', 'bitcoin', text, flags=re.I))
     qualified = _CRYPTO.search(text) or _PROJECT_DEPICTION.search(text) or (assets and _ASSET_COMPARISON.search(text))
     for mark in _PROJECT_MARK.finditer(text):
@@ -174,11 +198,31 @@ def depicts_primary_asset(article: dict[str, Any], description: str) -> bool:
     return bool(primary_story_assets(article) & depicted_assets(description))
 
 
+def primary_market_graphic(description: str) -> bool:
+    '''Allow a secondary, unlabeled background chart behind a foreground coin.'''
+    if _TRADING_PAIR.search(description):
+        return True
+    chart = _ASSET_CHART.search(description)
+    return bool(chart and (_DATA_GRAPHIC.search(description) or
+                           not _FOREGROUND_COIN.search(description[:chart.start()])))
+
+
 def misleading_asset_chart(article: dict[str, Any], description: str) -> bool:
     '''Detect a different named asset on a chart, pair or directional graphic.'''
-    if not _ASSET_CHART.search(description):
+    pairs = list(_TRADING_PAIR.finditer(description))
+    if not pairs and not _ASSET_CHART.search(description):
         return False
     story_assets = primary_story_assets(article)
+    for pair in pairs:
+        base = _named_assets(f'{pair[1].upper()} price', article=True)
+        if base and story_assets:
+            if base.isdisjoint(story_assets):
+                return True
+        elif not re.search(rf'\b{re.escape(pair[1])}\b', _story_text(article), re.I):
+            return True
+    # Only the base remains for subsequent chart-label checks. Otherwise
+    # "ETH/USDT price chart" could be read as a second, independent USDT graph.
+    description = _TRADING_PAIR.sub(r'\1', description)
     image_assets = _named_assets(description)
     if story_assets and image_assets and not story_assets & image_assets:
         return True
@@ -193,7 +237,7 @@ def misleading_asset_chart(article: dict[str, Any], description: str) -> bool:
         label = match[1] or match[2]
         if label.lower() in {'stock', 'price', 'trading', 'market', 'financial', 'candlestick'}:
             continue
-        label_assets = _named_assets(label)
+        label_assets = _named_assets(f'{label} price', article=True)
         if label_assets and story_assets:
             if not label_assets & story_assets:
                 return True
@@ -226,7 +270,7 @@ def crypto_image_match(article: dict[str, Any], description: str, *, creator_nam
             nearby = first[:visual.start()].split()[-2:] + [visual[0]] + first[visual.end():].split()[:2]
             if _domain(' '.join(nearby)):
                 return True
-        if _ASSET_CHART.search(first):
+        if _ASSET_CHART.search(first) or _TRADING_PAIR.search(first):
             return True
         if any(_domain(match[1] or match[2]) for match in _PHYSICAL_ASSET.finditer(first)):
             return True

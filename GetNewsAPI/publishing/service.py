@@ -35,6 +35,12 @@ logger = logging.getLogger(__name__)
 ImagePreparer = Callable[[Mapping[str, Any]], tuple[int | None, dict[str, Any]]]
 
 
+class RequiredFeaturedImageUnavailable(RuntimeError):
+    '''A mandatory image was unavailable before any post creation attempt.'''
+
+    code = 'required_featured_image_missing_before_create'
+
+
 def build_publication_key(
     rich_article_id: int,
     raw_article_id: int | None,
@@ -50,6 +56,29 @@ def build_publication_key(
 
 def publication_key_prefix(publication_key: str) -> str:
     return hashlib.sha256(publication_key.encode("utf-8")).hexdigest()[:12]
+
+
+def _is_first_image_retry(claim: PublicationClaim) -> bool:
+    '''Allow one image retry only when the first claim stopped before CREATE.
+
+    Claim acquisition consumes the marker atomically. Interrupted claims and
+    generic publication errors must still go through normal reconciliation.
+    '''
+    row = claim.article
+    raw_id = row.get('raw_article_id')
+    return (
+        claim.attempt == 2 and not claim.recovered
+        and row.get('publish_status') == 'retryable'
+        and row.get('publish_last_error') == RequiredFeaturedImageUnavailable.code
+        and type(row.get('publish_attempt_count')) is int and row['publish_attempt_count'] == 1
+        and row.get('published') == 0
+        and raw_id is not None and raw_id == row.get('durable_raw_article_id')
+        and row.get('publication_key') == build_publication_key(row['id'], raw_id, row.get('news_url'))
+        and all(name in row and row[name] is None for name in (
+            'wp_post_id', 'wp_post_url', 'wp_post_created_at', 'wp_media_id',
+            'publish_claim_token', 'publish_claimed_at',
+        ))
+    )
 
 
 class PublishingService:
@@ -227,8 +256,8 @@ class PublishingService:
                 persist_external_state=persist_external,
                 existing_external_url=row.get('wp_post_url'),
                 creation_is_fresh=(
-                    claim.attempt == 1 and not claim.recovered
-                    and is_fresh_publication_state(row)
+                    (claim.attempt == 1 and not claim.recovered and is_fresh_publication_state(row))
+                    or _is_first_image_retry(claim)
                 ),
                 authorize_capacity_create=(authorize_capacity_create if self.capacity_enabled else None),
             )
@@ -260,7 +289,21 @@ class PublishingService:
                     return self._complete_result(claim, PublicationResult(
                         success=False, deferred=True, error=QUOTA_EXHAUSTED,
                     ))
-            image = self._prepare_image(claim, key)
+            try:
+                image = self._prepare_image(claim, key)
+            except RequiredFeaturedImageUnavailable:
+                if claim.attempt == 1 and context.creation_is_fresh:
+                    code = RequiredFeaturedImageUnavailable.code
+                    state = 'retryable'
+                    saved = self.repository.fail(rich_id, claim.token, code)
+                else:
+                    code = 'required_featured_image_retry_exhausted'
+                    state = 'manual_review'
+                    saved = self.repository.require_manual_reconciliation(rich_id, claim.token, code)
+                if not saved:
+                    raise RuntimeError('publication claim ownership was lost while recording image failure')
+                logger.error('[WP-PUBLISH] rich_article_id=%s state=%s code=%s', rich_id, state, code)
+                return False
             publish_result = self.publisher.publish(article, image, context)
             return self._complete_result(claim, publish_result)
         except PublicationDuplicateRejected as exc:

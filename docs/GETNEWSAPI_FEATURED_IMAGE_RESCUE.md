@@ -28,6 +28,17 @@ Taproot transactions, addresses and wallets identify Bitcoin. A report about
 Ledger and Taproot users can therefore reuse a Bitcoin coin photo. A ledger
 alone or a botanical taproot supplies no crypto evidence.
 
+Charts and trading screens require market coverage in the headline, or in
+the lead when the headline is absent. A plain secondary chart behind a
+foreground coin can qualify. The base instrument in a pair such as
+`BTCUSDT` must match, even when the quote currency is the subject of the
+article. A Bitcoin ATM needs ATM or adoption context. For AI research at
+ETH Zurich, the institution's name supplies no Ethereum evidence. University
+or research illustrations qualify. Wallet incidents can use security imagery
+that depicts a wallet. The generated prompt uses fixed event descriptions
+before article tags. These checks rely on provider descriptions. Review
+the actual crops for unmentioned tickers, logos and other contradictions.
+
 The relevance flag defaults to false. When enabled, every strict V2 selection
 and emergency rescue needs a direct or thematic match, including for stories
 without a recognized crypto topic. Published stock is always rechecked.
@@ -157,29 +168,38 @@ reuses require the recorded crop hash to match when available.
 
 ## Final generated-image phase
 
-`IMAGE_REQUIRE_FEATURED_IMAGE=true` defaults on. For V2 hybrid/stock routing, once
-all enabled stock stages finish without featured media, the final chain
-tries Grok and then the existing OpenAI image helper. Both existing image models
-and preparation paths remain unchanged. This final requirement selects that
-chain even when normal optional-generation settings would disable it; explicit
-source/generated-only modes and V1 retain their existing routes.
+V2 automatic hybrid and stock modes require all three results before paid
+generation, including when the image is optional.
 
-The strict selector's `generation_allowed` and the meaning of
-`IMAGE_GENERATION_ON_PROVIDER_ERROR=false` are unchanged: a provider failure still
-blocks normal generation. The separate `final_generation_rescue_allowed` flag
-can become true only after emergency completion, including an empty safe pool,
-a configured zero attempt limit, or an explicitly disabled emergency phase.
-Setting `IMAGE_REQUIRE_FEATURED_IMAGE=false` restores the normal generation gate
-after the enabled stock stages. The publisher skips invalid stock metadata
-and tries the remaining candidates before considering generation.
+1. `stock_search_exhausted=True` confirms that providers completed search
+   and the strict download budget left no untried candidates.
+2. `emergency_exhausted=True` confirms rescue was enabled with a positive
+   limit and exhausted the eligible pool. Completion alone is insufficient.
+3. `stock_library_status=exhausted` confirms that the bounded WordPress
+   history check found no usable attachment. Unverified attachments, an
+   incomplete check, a disabled library or a database failure block generation.
 
-A V2 stock-route image can still be absent if safe stock fails and both generated
-providers fail/unavailable, or WordPress media upload fails. This produces an
-ERROR `image_terminal reason=final_image_failure`, with `final_image_failure=true`.
-Final source and strict/emergency/final-generation counters accompany success
-and failure. Publishing semantics remain unchanged; this change does not add a
-post-publication veto or alter Yoast handling. V1 rollback retains its existing
-fail-closed metadata behavior, including possible publication without media.
+The publisher can still select safe stock after a provider error. It cannot
+authorize paid generation on that error, even if a legacy override is set.
+Check `generation_blocked_reason` when no eligible image was found. Provider
+outages may reduce publishing throughput. Resolve the failed dependency
+before interpreting the results as an image-quality improvement.
+
+With `IMAGE_REQUIRE_FEATURED_IMAGE=true` (default), the final chain tries
+Grok and then OpenAI if Grok returns no image. `generation_attempts` counts
+image helper calls. `generation_succeeded` identifies the provider returning
+image bytes. Neither proves a billable request or successful WordPress
+publication. Use `final_image_source`, `final_image_failure` and the published
+post and media IDs to establish the outcome. Text-generation warnings are
+separate. Explicit source-only, generation-only and V1 routing are unchanged.
+
+A required V2 failure stops a new post before WordPress creation. Durable
+publication allows one retry on a later claim only after a verified fresh
+attempt stopped at image preparation. The retry preserves identity,
+reconciliation, duplicate and capacity checks. A second failure goes to
+manual review. Existing capacity reservations follow the normal policy.
+Legacy publication records a failed item and continues the batch without a
+persistent retry counter. Optional images may still be absent.
 
 ## Next DEV verification
 
@@ -203,7 +223,34 @@ strict provider summaries, `[IMG-RESCUE]`, `[IMG-LIBRARY]` and
 `[IMG-V2] image_terminal` for each article. For reused media, compare the
 new post's `featured_media` with the original media ID and verify unchanged
 credits and publication key. Require `generation_attempts=none` whenever
-stock succeeds. Grok is the last resort after all enabled stock stages fail.
+stock succeeds.
+
+Start a fresh audit for the deployed revision. Record the DEV commit, built
+image digest, active container, healthy startup time and branch comparison.
+Retire the old PR #24 evidence for this decision. Follow every scheduled
+pipeline starting after healthy startup at minutes 05 and 35. Capture the
+first four consecutive slots in UTC and Europe/Budapest, then extend until
+four completed runs have published a meaningful sample of distinct posts.
+Keep empty and failed slots in the timeline. Save the evidence before the
+ten-entry history rotates. Exclude manual runs and every other container.
+
+For each slot verify the execution target, final pipeline counts, publication
+IDs, retries, Fetch, Embedding Ingest and Embedding Worker health. Review each
+DEV listing and post against the headline, lead, displayed image, alt and
+credit. Count direct, thematic, weak and misleading results separately.
+Check strict, rescue, library and generation paths against the terminal logs.
+Keep Vision in stock shadow mode with a 100-unit limit on DEV only. Record
+decisions, evidence, status, errors, units, abstentions and budget skips.
+Only a completed check can provide visual evidence.
+
+Withhold a merge recommendation on any missing evidence, changed revision,
+failed job, blank required grade, missing media or credit, contradictory
+alt, weak or misleading subject, or premature generation. Do not infer live
+fallback coverage from zero attempts. The prior read-only Ledger replay
+(media 6659 on post 6660) does not establish live library selection. Recheck
+both branch tips and the deployment before the decision. DevOps must verify
+production V2, required relevance, positive rescue budget, required media
+and library settings independently. Do not carry DEV Vision settings over.
 
 Openverse identification and Bearer checks remain unverified from the same DEV
 egress. Use the opt-in procedure in

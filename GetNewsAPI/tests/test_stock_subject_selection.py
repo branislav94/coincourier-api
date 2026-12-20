@@ -556,7 +556,9 @@ class StockSubjectSelectionTests(unittest.TestCase):
                 return select(article_context, providers, downloads, **kwargs)
 
             with self.subTest(generation_enabled=generation_enabled), subject_mode('enforce'), ExitStack() as stack:
+                stack.enter_context(patch.object(publisher.PublicationRepository, 'recent_published_stock', return_value=[]))
                 for name, value in {
+                    'IMAGE_STOCK_LIBRARY_REUSE_ENABLED': True,
                     'IMAGE_SEARCH_ENGINE': 'v2', 'IMAGE_SOURCE_MODE': 'stock', 'IMAGE_SOURCE_PRIORITY': 'stock_first',
                     'USE_SOURCE_IMAGES': False, 'IMAGE_REQUIRE_FEATURED_IMAGE': False,
                     'IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED': True, 'IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED': True,

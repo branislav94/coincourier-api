@@ -107,6 +107,7 @@ class StockLibraryPublishingTests(unittest.TestCase):
         self.assertTrue(self.provider.calls)
         self.history.assert_called_once()
         self.assertIs(metadata['stock_library_reused'], True)
+        self.assertEqual(metadata['stock_library_status'], 'selected')
         self.assertEqual(metadata['stock_relevance'], relevance)
         self.assertEqual(metadata['asset_key'], f'pexels:{media_id}')
         self.assertEqual(metadata['final_image_source'], 'pexels')
@@ -163,22 +164,80 @@ class StockLibraryPublishingTests(unittest.TestCase):
         self.assertEqual([call.args[0] for call in self.load.call_args_list], [702])
         self.assertEqual(self.google.call_count, 2)
 
-    def test_unavailable_attachments_are_exhausted_before_generation(self) -> None:
-        '''Grok can run only after the remaining stock crops prove unavailable.'''
+    def test_all_eligible_attachments_checked_before_generation(self) -> None:
+        '''Confirmed mismatches, unlike read errors, can rule out the entire library.'''
         events = Mock()
         events.attach_mock(self.load, 'read')
         events.attach_mock(self.generate, 'generate')
-        self.load.side_effect = [None, None]
-        media_id, metadata = self._select()
+        self.google.side_effect = [google_response(('Curlew', 0.98)), google_response(('Curlew', 0.98))]
+        with patch.object(publisher, 'STOCK_IMAGE_VISION_MODE', 'enforce'):
+            media_id, metadata = self._select()
         self.assertIsNone(media_id)
         self.assertFalse(metadata.get('stock_library_reused'))
-        self.google.assert_not_called()
+        self.assertTrue(metadata['stock_search_exhausted'])
+        self.assertTrue(metadata['emergency_exhausted'])
+        self.assertEqual(metadata['stock_library_status'], 'exhausted')
+        self.assertTrue(metadata['final_generation_rescue_allowed'])
+        self.assertEqual(self.google.call_count, 2)
         self.assertEqual([(name, args[0]) for name, args, _ in events.mock_calls], [
             ('read', 701), ('read', 702), ('generate', 'grok'), ('generate', 'openai'),
         ])
 
-    def test_disabled_library_keeps_legacy_generation_order(self) -> None:
-        '''Respect opt-out, disabled emergency rescue and a zero rescue budget.'''
+    def test_unavailable_attachments_block_paid_fallback(self) -> None:
+        '''Unverified WordPress crops do not count as evidence against stock.'''
+        self.load.side_effect = [None, None]
+        media_id, metadata = self._select()
+        self.assertIsNone(media_id)
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_library_attachment_unavailable')
+        self.assertEqual(self.load.call_count, 2)
+        self.google.assert_not_called()
+        self.generate.assert_not_called()
+
+    def test_attachment_limit_leaves_unchecked_options(self) -> None:
+        '''An unchecked second eligible photo blocks paid generation after one rejection.'''
+        with (
+            patch.object(stock_library, '_MAX_ATTACHMENT_CHECKS', 1),
+            patch.object(publisher, 'STOCK_IMAGE_VISION_MODE', 'enforce'),
+        ):
+            media_id, metadata = self._select()
+        self.assertIsNone(media_id)
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_library_check_limit')
+        self.load.assert_called_once()
+        self.google.assert_called_once()
+        self.generate.assert_not_called()
+
+    def test_failed_attachment_still_allows_another_valid_library_image(self) -> None:
+        '''An unavailable direct crop should not hide a credited thematic alternative.'''
+        self.load.side_effect = [None, self.thematic_crop]
+        media_id, metadata = self._select()
+        self.assertEqual(media_id, 702)
+        self.assertEqual([call.args[0] for call in self.load.call_args_list], [701, 702])
+        self._assert_reuse(metadata, 702, 'thematic')
+
+    def test_unavailable_library_cannot_trigger_paid_fallback(self) -> None:
+        '''Even permissive historical settings cannot turn a database error into a miss.'''
+        self.history.side_effect = RuntimeError('confidential connection details')
+        for required in (False, True):
+            with (
+                self.subTest(required=required),
+                patch.multiple(
+                    publisher, IMAGE_REQUIRE_FEATURED_IMAGE=required, IMAGE_GENERATION_ON_PROVIDER_ERROR=True,
+                    IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED=False,
+                ),
+                self.assertLogs(level='INFO') as records,
+            ):
+                media_id, metadata = self._select()
+                self.assertIsNone(media_id)
+                self.assertEqual(metadata['generation_blocked_reason'], 'stock_library_unavailable')
+                self.assertFalse(metadata['final_generation_rescue_allowed'])
+                terminal = next(line for line in records.output if 'image_terminal' in line)
+                self.assertIn('generation_attempts=none', terminal)
+                self.assertIn('stock_library_status=unavailable', terminal)
+                self.assertNotIn('confidential', ' '.join(records.output))
+                self.generate.assert_not_called()
+
+    def test_disabled_stock_stages_block_generation(self) -> None:
+        '''Opt-out, disabled emergency rescue and a zero rescue budget all leave stock unverified.'''
         for setting, value in (
             ('IMAGE_STOCK_LIBRARY_REUSE_ENABLED', False),
             ('IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED', False),
@@ -192,4 +251,6 @@ class StockLibraryPublishingTests(unittest.TestCase):
                 self.history.assert_not_called()
                 self.load.assert_not_called()
                 self.google.assert_not_called()
-                self.assertEqual([call.args[0] for call in self.generate.call_args_list], ['grok', 'openai'])
+                self.assertFalse(metadata['final_generation_rescue_allowed'])
+                self.assertIn(metadata['generation_blocked_reason'], {'stock_library_disabled', 'stock_rescue_disabled'})
+                self.generate.assert_not_called()

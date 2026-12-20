@@ -1332,11 +1332,13 @@ class AttributionFlowTests(unittest.TestCase):
             patch.object(publisher, "IMAGE_SEARCH_ENGINE", "v2"),
             patch.object(publisher, "IMAGE_REQUIRE_FEATURED_IMAGE", False),
             patch.object(publisher, "IMAGE_SOURCE_MODE", "hybrid"),
-            patch.object(publisher, "IMAGE_SOURCE_PRIORITY", "stock_first"),
+            # This fixture only verifies attribution on a generated image.
+            # A missing stock search result cannot authorize automatic generation.
+            patch.object(publisher, 'IMAGE_SOURCE_PRIORITY', 'grok_only' if from_generation else 'stock_first'),
             patch.object(publisher, "USE_SOURCE_IMAGES", False),
             patch.object(
                 publisher, "_search_stock_image_content",
-                return_value=(None, True) if from_generation else (selected, False),
+                return_value=(selected, False),
             ),
             patch.object(publisher, "_generated_image_content", return_value=selected) as generated,
             patch.object(publisher, "upload_media", return_value=88) as upload,

@@ -5,7 +5,7 @@ CoinCourier evaluates the headline and lead locally. For an eligible V2 stock ca
 | `STOCK_IMAGE_VISION_SCOPE` | Crops eligible for review |
 | --- | --- |
 | `rescue` (default) | The original two checks on emergency stock. A hardware-wallet or recovery-seed story can conflict with a dandelion photo. A financial-record or record ETF-flow story can conflict with a vinyl record. |
-| `stock` | Otherwise uploadable strict and emergency stock crops for crypto stories and the original pilot topics. |
+| `stock` | Eligible strict, emergency and reused library stock crops for crypto stories and the original pilot topics. |
 
 With stock scope, a single explicit asset label at or above `0.90` can flag a different single-asset story. For example, a Bitcoin label on an XRP story produces `asset_mismatch`. Generic coin or finance labels cannot cancel that conflict. A second named asset at or above `0.70` makes the evidence ambiguous. Related ETH staking tokens count as one family for this check. Provider checks still apply independently.
 
@@ -21,12 +21,12 @@ For a crypto story, specific bird, fox, produce-market, botanical or vinyl-recor
    ```dotenv
    STOCK_IMAGE_VISION_MODE=shadow
    STOCK_IMAGE_VISION_SCOPE=stock
-   STOCK_IMAGE_VISION_MONTHLY_UNIT_LIMIT=20
+   STOCK_IMAGE_VISION_MONTHLY_UNIT_LIMIT=100
    ```
 
-   The example preserves the 20-unit DEV ceiling. After that limit, uncached crops skip submission. Count those separately from reviewed images. The V2 terminal field `generation_attempts` lists the image providers attempted in order, or `none` when the pipeline skipped generation.
+   The 100-unit monthly ceiling applies only to this DEV trial. After that limit, uncached crops skip submission. Count skips separately from abstentions and completed reviews. Neither a skip nor an abstention establishes visual approval. The V2 terminal field `generation_attempts` lists image helpers attempted in order, or `none` when the pipeline skipped generation.
 
-3. Deploy the reviewed `dev` revision and restart DEV through the normal deployment. Record the deployed SHA, image digest and UTC start time. Run the probe in `getnewsapi-dev` with the same `WRITABLE_STATE_DIR=/data` as the publisher and its scheduled jobs. Keep `/data/stock_image_vision.sqlite3` on the persistent volume across restarts and stock-cache cleanups. Publisher and probe share this accounting store.
+3. After the approved DEV rollout, record the deployed SHA, image digest, container ID and healthy UTC start time. The merge audit uses scheduled runs only. Keep `/data/stock_image_vision.sqlite3` on the persistent volume across restarts and stock-cache cleanups. The separate manual probe below shares the publisher's accounting store and is outside the merge audit.
 
 In shadow mode a flagged crop stays eligible. Keep DEV in shadow until a reviewer has evaluated the images and approved enforcement. To return to the original two rescue checks, set `STOCK_IMAGE_VISION_SCOPE=rescue` and restart. To disable Vision, set `STOCK_IMAGE_VISION_MODE=off` and restart.
 

@@ -123,7 +123,9 @@ class VisionPublishingTests(unittest.TestCase):
         generated = (fixture_jpeg("blue"), "fixture.jpg", {"provider": "grok"}) if generate else None
         adapter = publisher.WordPressPublisher()
         with ExitStack() as stack:
+            stack.enter_context(patch.object(publisher.PublicationRepository, 'recent_published_stock', return_value=[]))
             for name, value in {
+                'IMAGE_STOCK_LIBRARY_REUSE_ENABLED': True,
                 "IMAGE_SEARCH_ENGINE": engine, "IMAGE_SOURCE_MODE": "hybrid", "IMAGE_SOURCE_PRIORITY": priority,
                 "USE_SOURCE_IMAGES": source is not None, "PRIMARY_IMAGE_PROVIDER": "grok", "IMAGE_FALLBACK_PROVIDER": "openai",
                 "OPENAI_IMAGE_FALLBACK": True, "IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED": True,

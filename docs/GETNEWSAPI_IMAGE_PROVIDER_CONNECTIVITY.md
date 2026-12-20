@@ -67,10 +67,8 @@ testable from this checkout.
 
 Keep provider order, thresholds, reuse protection and generation policy unchanged.
 An unavailable Openverse remains `provider_failed`, not confirmed exhaustion.
-With `IMAGE_GENERATION_ON_PROVIDER_ERROR=false`, it cannot authorize normal
-generation when no stock provider succeeds. The separate
-`IMAGE_REQUIRE_FEATURED_IMAGE=true` policy permits final Grok/OpenAI rescue only
-after the bounded emergency stock phase completes; see
+An unresolved provider error blocks automatic V2 generation even when an
+image is required. Continue checking emergency and published stock. See
 [featured-image rescue](GETNEWSAPI_FEATURED_IMAGE_RESCUE.md). Restart runtime processes after an approved
 environment change; configuration is read at import time.
 

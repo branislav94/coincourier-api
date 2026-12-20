@@ -70,6 +70,7 @@ from .stock_library import reuse_published_stock
 from image_search.license_policy import normalize_license_name
 from image_search.reuse import record_image_usage
 from image_search.subject_policy import article_correlation_id
+from image_search.topic_relevance import primary_story_assets, specific_stock_topic
 from image_search.vision import VisionCheck, VisionDecision
 from image_search.vision_policy import build_stock_vision_rule, build_vision_conflict_rule, classify_vision_topic
 from duplicate_detection.enforcement import DUPLICATE_COUNTER_NAMES
@@ -83,7 +84,9 @@ from publishing.models import (
     PublicationResult,
     is_fresh_publication_state,
 )
-from publishing.service import PublishingService, build_publication_key, publication_key_prefix
+from publishing.service import (
+    PublishingService, RequiredFeaturedImageUnavailable, build_publication_key, publication_key_prefix,
+)
 from repositories.publication import PublicationRepository
 from repositories.publication_capacity import CapacityRepository, CapacityUnavailable, CapacityAlreadyAttempted
 from publishing.capacity import CAPACITY_UNAVAILABLE, QUOTA_EXHAUSTED, STALE_BACKLOG, needs_freshness_review
@@ -552,6 +555,33 @@ def _subject_from_tags(tags: set[str]) -> str:
     # default
     return "stylized crypto scene with a generic coin and a blockchain network grid"
 
+def _illustration_subject(title: str, tags: set[str]) -> str:
+    '''Prefer the reported event over incidental tags without interpolating untrusted copy.'''
+    article = {'title': title}
+    event = specific_stock_topic(article)
+    motifs = {
+        'research': 'neural network diagram with a hidden circuit path under a magnifying glass',
+        'wallet': 'hardware wallet beside a protective shield and an encrypted data file',
+        'security': 'digital wallet and a padlock guarding a trail of network transactions',
+        'technical': 'cryptographic keys and a digital signature over a blockchain network diagram',
+        'corporate': 'share certificates and filing folders on an institutional finance desk',
+    }
+    if event in motifs:
+        return motifs[event]
+    if re.search(r'\b(?:regulation|regulators?|regulatory|proposed rules?|capital rules?|legislation)\b', title, re.I):
+        return 'scales of justice beside a legal document and blockchain nodes'
+    if re.search(r'\b(?:custody|transfers?|treasury|holdings?|reserves?|purchases?)\b', title, re.I):
+        return 'digital asset vault with token stacks and a secure ledger of transactions'
+    assets = primary_story_assets(article)
+    if assets == {'bitcoin'}:
+        return 'physical gold coin with a subtle B-like glyph over a connected blockchain network'
+    if assets == {'ethereum'}:
+        return 'faceted crystal token above connected smart contract nodes'
+    if assets:
+        return 'unmarked digital tokens over a connected blockchain network'
+    return _subject_from_tags(tags)
+
+
 def build_image_prompt(title: str, hashtags: str) -> str:
     """
     Build a varied but policy-safe prompt for image generation.
@@ -594,7 +624,7 @@ def build_image_prompt(title: str, hashtags: str) -> str:
     else:
         palette = _stable_choice(key + ":pal", PALETTES_NEUTRAL)
 
-    subject = _subject_from_tags(tags)
+    subject = _illustration_subject(title, tags)
 
     # assemble — we hint at topic but forbid rendering text/logos/people
     return (
@@ -1440,22 +1470,25 @@ def _stock_image_content(article: dict[str, Any]) -> tuple[bytes, str, dict[str,
 
 
 def _generation_allowed_after_search(search_exhausted: bool) -> bool:
-    if IMAGE_SEARCH_ENGINE != "v2" or not IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED:
-        return True
-    if search_exhausted:
-        logger.info(
-            "[IMG-V2] all available search providers exhausted; continuing to generated image fallback"
-        )
-        return True
-    if IMAGE_GENERATION_ON_PROVIDER_ERROR:
-        logger.warning(
-            "[IMG-V2] search was not confirmed exhausted; generation allowed by IMAGE_GENERATION_ON_PROVIDER_ERROR=true"
-        )
-        return True
-    logger.warning(
-        "[IMG-V2] stock search did not confirm exhaustion; skipping generated image fallback"
-    )
-    return False
+    '''V2 cannot buy an image when a stock search failed or stopped early.'''
+    return IMAGE_SEARCH_ENGINE != 'v2' or search_exhausted
+
+
+def _stock_generation_blocker(search: ImageSearchResult, summary: dict[str, Any]) -> str:
+    '''Require affirmative exhaustion of every stock stage, even for mandatory media.'''
+    if search.provider_failures:
+        return 'stock_provider_error'
+    if search.search_budget_exhausted:
+        return 'stock_search_limit'
+    if not search.providers_attempted or not _generation_allowed_after_search(search.all_available_providers_exhausted):
+        return 'stock_search_incomplete'
+    if not IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED or IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT <= 0:
+        return 'stock_rescue_disabled'
+    if not summary['emergency_completed'] or not summary['emergency_exhausted']:
+        return 'stock_rescue_incomplete'
+    if summary['stock_library_status'] != 'exhausted':
+        return 'stock_library_' + summary['stock_library_status']
+    return ''
 
 
 def _upload_v2_stock_route(
@@ -1479,6 +1512,12 @@ def _upload_v2_stock_route(
         "emergency_download_attempts": 0,
         "emergency_attempts": 0,
         'emergency_cached_finishes': 0,
+        'emergency_exhausted': False,
+        'stock_search_exhausted': False,
+        'stock_library_status': 'not_attempted',
+        'generation_blocked_reason': '',
+        'generation_attempts': generation_attempts,
+        'generation_succeeded': '',
         "emergency_completed": False,
         "emergency_selected": False,
         "emergency_selected_provider": "",
@@ -1487,11 +1526,22 @@ def _upload_v2_stock_route(
     }
 
     def generate(provider: str, *, fallback_used: bool) -> tuple[bytes, str, dict[str, Any]] | None:
-        '''Count image-provider attempts separately from the final WordPress media source.'''
+        '''Record provider attempts and returned image bytes separately from WordPress upload.'''
         generation_attempts.append(provider)
-        return _generated_image_content(provider, title, hashtags, fallback_used=fallback_used)
+        try:
+            generated = _generated_image_content(provider, title, hashtags, fallback_used=fallback_used)
+        except Exception as exc:
+            logger.warning(
+                '[IMG-V2] image generation failed provider=%s error_type=%s', provider, type(exc).__name__,
+            )
+            return None
+        if not generated or not generated[0]:
+            return None
+        summary['generation_succeeded'] = provider
+        return generated
 
     def finish(value: tuple[int | None, dict[str, Any]]) -> tuple[int | None, dict[str, Any]]:
+        '''Record the single terminal result including separate stock, generation and upload outcomes.'''
         media_id, metadata = value
         metadata = {**image_meta, **metadata, **summary}
         if media_id:
@@ -1513,14 +1563,19 @@ def _upload_v2_stock_route(
             "emergency_attempts=%s emergency_completed=%s "
             "emergency_selected=%s emergency_selected_provider=%s emergency_original_rejection_reason=%s "
             'final_generation_rescue_allowed=%s final_image_source=%s final_image_failure=%s '
-            'stock_relevance=%s emergency_cached_finishes=%s generation_attempts=%s stock_library_reused=%s',
+            'stock_relevance=%s emergency_cached_finishes=%s generation_attempts=%s generation_succeeded=%s '
+            'stock_library_reused=%s '
+            'stock_search_exhausted=%s emergency_exhausted=%s stock_library_status=%s generation_blocked_reason=%s',
             correlation, reason, metadata["strict_stock_selected"], metadata["emergency_stock_rescue_attempted"],
             metadata["emergency_candidates_available"], metadata["emergency_download_attempts"],
             metadata["emergency_attempts"], metadata["emergency_completed"],
             metadata["emergency_selected"], metadata["emergency_selected_provider"], metadata["emergency_original_rejection_reason"],
             metadata["final_generation_rescue_allowed"], metadata["final_image_source"], metadata["final_image_failure"],
             metadata.get('stock_relevance', ''), metadata['emergency_cached_finishes'],
-            ','.join(generation_attempts) or 'none', bool(metadata.get('stock_library_reused')),
+            ','.join(generation_attempts) or 'none', metadata['generation_succeeded'] or 'none',
+            bool(metadata.get('stock_library_reused')),
+            metadata['stock_search_exhausted'], metadata['emergency_exhausted'], metadata['stock_library_status'],
+            metadata['generation_blocked_reason'] or 'none',
         )
         return media_id, metadata
 
@@ -1596,6 +1651,7 @@ def _upload_v2_stock_route(
         image_meta["featured_image_rejected_reason"] = value[1].get("featured_image_rejected_reason") or "media_upload_failed"
 
     strict_result = context.get("result") or ImageSearchResult(all_available_providers_exhausted=exhausted)
+    summary['stock_search_exhausted'] = strict_result.all_available_providers_exhausted
     if (STOCK_IMAGE_VISION_SCOPE == 'rescue' and STOCK_IMAGE_VISION_MODE != 'off'
             and IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED):
         topic = classify_vision_topic(article)
@@ -1611,34 +1667,30 @@ def _upload_v2_stock_route(
     if ready:
         return finish(ready)
 
-    if (IMAGE_STOCK_LIBRARY_REUSE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED
-            and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0):
-        reused = reuse_published_stock(
+    if not IMAGE_STOCK_LIBRARY_REUSE_ENABLED:
+        summary['stock_library_status'] = 'disabled'
+    elif IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0:
+        library = reuse_published_stock(
             article, strict_result, same_origin=WordPressPublisher._same_wordpress_origin,
             reject_crop=reject_stock_crop if vision_rule else None,
         )
-        if reused:
-            return finish(reused)
+        summary['stock_library_status'] = library.status
+        if library.selected:
+            return finish(library.selected)
 
-    generation_allowed = _generation_allowed_after_search(exhausted)
-    # This final policy is separate from the normal provider-error gate. It can
-    # activate only after the observed safe-stock pool has completed its budget.
-    final_rescue_allowed = bool(IMAGE_REQUIRE_FEATURED_IMAGE and summary["emergency_completed"])
-    summary["final_generation_rescue_allowed"] = final_rescue_allowed
-    if final_rescue_allowed:
+    summary['generation_blocked_reason'] = _stock_generation_blocker(strict_result, summary)
+    generation_allowed = not summary['generation_blocked_reason']
+    if not generation_allowed and (IMAGE_GENERATION_ON_PROVIDER_ERROR or not IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED):
         logger.warning(
-            "[IMG-V2] final_generation_rescue_allowed=true emergency_completed=true normal_generation_allowed=%s",
-            generation_allowed,
+            '[IMG-V2] ignoring generation override article=%s reason=%s',
+            strict_result.article_correlation_id, summary['generation_blocked_reason'],
         )
+    final_rescue_allowed = IMAGE_REQUIRE_FEATURED_IMAGE and generation_allowed
+    summary['final_generation_rescue_allowed'] = final_rescue_allowed
+    if final_rescue_allowed:
+        logger.info('[IMG-V2] final_generation_rescue_allowed=true stock_stages_exhausted=true')
         for provider in ("grok", "openai"):
-            try:
-                selected = generate(provider, fallback_used=provider == 'openai')
-            except Exception as exc:
-                logger.warning(
-                    "[IMG-V2] final generated rescue failed provider=%s error_type=%s",
-                    provider, type(exc).__name__,
-                )
-                selected = None
+            selected = generate(provider, fallback_used=provider == 'openai')
             if selected:
                 return finish(_upload_prepared_image(selected, article, image_meta))
         return finish((None, image_meta))
@@ -2432,6 +2484,24 @@ class WordPressPublisher:
 
 
 # ---------- Main publisher ---------------------------------------------------
+def _prepare_publication_image(item: Mapping[str, Any]) -> tuple[int | None, dict[str, Any]]:
+    '''Stop automatic V2 publication when its required image route fails.'''
+    media_id, metadata = upload_image(
+        item.get('image_url'),
+        title=item['title'],
+        hashtags=item.get('hashtags', ''),
+        article=dict(item),
+    )
+    if (
+        IMAGE_REQUIRE_FEATURED_IMAGE and IMAGE_SEARCH_ENGINE == 'v2'
+        and metadata.get('mode', IMAGE_SOURCE_MODE) in {'hybrid', 'stock'}
+        and metadata.get('priority', IMAGE_SOURCE_PRIORITY) not in {'grok_only', 'openai_only'}
+        and (type(media_id) is not int or media_id <= 0 or metadata.get('final_image_failure') is True)
+    ):
+        raise RequiredFeaturedImageUnavailable(RequiredFeaturedImageUnavailable.code)
+    return media_id, metadata
+
+
 def publish_news_to_wp() -> dict[str, int | str]:
     """
     Publish due enriched news items to WordPress (featured image + Yoast SEO meta).
@@ -2505,18 +2575,10 @@ def publish_news_to_wp() -> dict[str, int | str]:
         if PUBLISH_DURABLE_STATE_ENABLED:
             repository = PublicationRepository()
 
-            def prepare_image(item: dict[str, Any]) -> tuple[int | None, dict[str, Any]]:
-                return upload_image(
-                    item.get("image_url"),
-                    title=item["title"],
-                    hashtags=item.get("hashtags", ""),
-                    article=item,
-                )
-
             service = PublishingService(
                 repository,
                 WordPressPublisher(),
-                prepare_image,
+                _prepare_publication_image,
                 claim_timeout_minutes=PUBLISH_CLAIM_TIMEOUT_MINUTES,
                 fresh_start_after=PIPELINE_FRESH_START_AFTER_UTC_SQL,
                 duplicate_mode=DUPLICATE_ENFORCEMENT_MODE,
@@ -2662,12 +2724,15 @@ def publish_news_to_wp() -> dict[str, int | str]:
                                 except CapacityUnavailable:
                                     result = PublicationResult(success=False, deferred=True, error=CAPACITY_UNAVAILABLE)
                             if result is None:
-                                featured_id, image_meta = upload_image(
-                                    item.get('image_url'),
-                                    title=item['title'],
-                                    hashtags=item.get('hashtags', ''),
-                                    article=item,
-                                )
+                                try:
+                                    featured_id, image_meta = _prepare_publication_image(item)
+                                except RequiredFeaturedImageUnavailable as exc:
+                                    logger.error(
+                                        '[WP-PUBLISH] rich_article_id=%s state=failed code=%s',
+                                        rich_id, exc.code,
+                                    )
+                                    failed += 1
+                                    continue
                                 image = None
                                 if featured_id:
                                     image = PublicationImage(external_id=featured_id, metadata=image_meta)
