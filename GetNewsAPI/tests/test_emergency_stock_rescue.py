@@ -10,7 +10,7 @@ from image_search.emergency import (
     CC_BY_CHANGE_NOTICE, MAX_REQUIRED_ATTRIBUTION_CHARS, _public_http_url,
     reject_rescue_candidate, rescue_images,
 )
-from image_search.models import DownloadedImage, ImageCandidate, RescueValidationResult
+from image_search.models import DownloadedImage, ImageCandidate, ImageSearchResult, RescueValidationResult
 from image_search.provider import ImageSearchProvider, ProviderUnavailable
 from image_search.selection import search_images
 
@@ -338,6 +338,74 @@ class EmergencyStockRescueTests(unittest.TestCase):
         again = rescue_images(strict, limit=2)
         self.assertEqual(again.emergency_summary["emergency_download_attempts"], 2)
         self.assertEqual(provider.calls, calls)
+
+    def test_finishing_a_stage_is_not_proof_of_exhaustion(self) -> None:
+        '''Only a successful search with a positive, enabled rescue can prove exhaustion.'''
+        empty = self.search([StaticProvider('pexels')])
+        self.assertTrue(rescue_images(empty).emergency_summary['emergency_exhausted'])
+        for result in (
+            rescue_images(empty, enabled=False),
+            rescue_images(empty, limit=0),
+            rescue_images(ImageSearchResult(all_available_providers_exhausted=True)),
+            rescue_images(self.search([])),
+            rescue_images(self.search([StaticProvider('pexels'), StaticProvider(
+                'openverse', failure=ProviderUnavailable('openverse', 'edge_access_denied', status_code=403),
+            )])),
+            rescue_images(self.search([StaticProvider('pexels', [candidate()])])),
+        ):
+            self.assertTrue(result.emergency_summary['emergency_completed'])
+            self.assertFalse(result.emergency_summary['emergency_exhausted'])
+
+    def test_exhaustion_requires_no_pending_candidate_at_limit(self) -> None:
+        '''A candidate left by the cap blocks generation until it too is ruled out.'''
+        items = [candidate(asset_id=str(i)) for i in range(2)]
+        loader = StaticDownloader({item.usable_url: ImageDownloadError('http_404') for item in items})
+        strict = self.search([StaticProvider('pexels', items)], downloader=loader)
+        with self.assertLogs('image_search.emergency', level='INFO') as logs:
+            partial = rescue_images(strict, limit=1)
+        self.assertTrue(partial.emergency_summary['emergency_completed'])
+        self.assertFalse(partial.emergency_summary['emergency_exhausted'])
+        self.assertIn('reason=emergency_stock_incomplete', ' '.join(logs.output))
+        self.assertEqual(len(loader.calls), 1)
+        complete = rescue_images(partial, limit=2)
+        self.assertTrue(complete.emergency_summary['emergency_exhausted'])
+        self.assertEqual(len(loader.calls), 2)
+
+    def test_strict_and_rescue_distinguish_failed_requests_from_unusable_photos(self) -> None:
+        '''A timeout or unknown transport error stays inconclusive across rescue calls.'''
+        for score in (.69, .99):
+            for error, exhausted in (
+                (ImageDownloadError('http_404'), True),
+                (ImageDownloadError('dimensions'), True),
+                (ImageDownloadError('http_429'), False),
+                (ImageDownloadError('timeout', provider_unavailable=True), False),
+                (ImageDownloadError('download_error'), False),
+            ):
+                with self.subTest(score=score, reason=error.reason):
+                    item = candidate(score=score)
+                    loader = StaticDownloader({item.usable_url: error})
+                    strict = self.search([StaticProvider('pexels', [item])], downloader=loader)
+                    result = rescue_images(strict)
+                    self.assertEqual(result.emergency_summary['emergency_exhausted'], exhausted)
+                    self.assertEqual(rescue_images(result).emergency_summary['emergency_exhausted'], exhausted)
+                    self.assertEqual(len(loader.calls), 1)
+
+    def test_operational_validation_failures_do_not_exhaust_stock(self) -> None:
+        '''Keep upload, metadata and unexpected validation failures distinct from explicit rejection.'''
+        for score in (.69, .99):
+            for outcome, exhausted in (
+                (RescueValidationResult(False, 'media_upload_failed'), False),
+                (RescueValidationResult(False, 'attribution_persistence_failed'), False),
+                (RescueValidationResult(False, 'unknown'), False),
+                (RuntimeError('interrupted'), False),
+                (RescueValidationResult(False, 'vision_context_mismatch'), True),
+            ):
+                with self.subTest(score=score, outcome=outcome):
+                    validator = Mock(side_effect=[outcome])
+                    strict = self.search([StaticProvider('pexels', [candidate(score=score)])], validator=validator)
+                    result = rescue_images(strict, post_download_validator=validator)
+                    self.assertEqual(result.emergency_summary['emergency_exhausted'], exhausted)
+                    validator.assert_called_once()
 
     def test_attribution_failure_is_hard_and_next_candidate_is_tried(self):
         first, second = candidate(asset_id="first", score=.69), candidate(asset_id="second", score=.68)

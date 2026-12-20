@@ -115,7 +115,9 @@ class FeaturedStockRescueTests(unittest.TestCase):
             return content, filename, {**metadata, "openai_fallback_used": bool(_kwargs.get("fallback_used"))}
 
         with ExitStack() as stack:
+            stack.enter_context(patch.object(publisher.PublicationRepository, 'recent_published_stock', return_value=[]))
             for name, value in {
+                'IMAGE_STOCK_LIBRARY_REUSE_ENABLED': True,
                 "IMAGE_SEARCH_ENGINE": engine, "IMAGE_SOURCE_MODE": mode, "IMAGE_SOURCE_PRIORITY": priority,
                 "USE_SOURCE_IMAGES": False, "PRIMARY_IMAGE_PROVIDER": "grok", "IMAGE_FALLBACK_PROVIDER": "openai",
                 "OPENAI_IMAGE_FALLBACK": fallback_enabled, "IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED": True,
@@ -243,7 +245,8 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertEqual(route.loader.calls, [(failed.provider, failed.usable_url), (unattempted.provider, unattempted.usable_url)])
         route.generate.assert_not_called()
 
-    def test_all_tiers_zero_through_four_fail_before_required_grok_openai_chain(self) -> None:
+    def test_all_tiers_zero_through_four_fail_without_buying_images_to_fix_metadata(self) -> None:
+        '''An interrupted search and failed media writes are not stock exhaustion.'''
         tier_zero = stock("pexels", "321", 0.97)
         tier_one = stock("pexels", "322", 0.71)
         tier_two = stock("pexels", "323", 0.96)
@@ -257,7 +260,7 @@ class FeaturedStockRescueTests(unittest.TestCase):
                         local_usage=local_usage, metadata_outcomes=[*failures, True],
                         generation_results={"openai": self.generated("openai")}) as route:
             media_id, metadata = self.upload()
-        self.assertEqual(media_id, 706)
+        self.assertIsNone(media_id)
         self.assertEqual([call.args[0] for call in route.cover.call_args_list], [item.asset_key.encode() for item in tier_order])
         self.assertEqual([item.metadata["emergency_rescue_tier"] for item in tier_order], [0, 1, 2, 3, 4])
         self.assertEqual(tier_zero.metadata["emergency_original_rejection_reason"], "strict_unattempted")
@@ -267,12 +270,11 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertEqual(metadata["emergency_download_attempts"], 4)
         self.assertTrue(metadata["emergency_completed"])
         self.assertFalse(metadata["emergency_selected"])
-        self.assertTrue(metadata["final_generation_rescue_allowed"])
-        self.assertEqual(metadata["final_image_source"], "openai")
-        self.assertFalse(metadata["final_image_failure"])
-        self.assertEqual([call.args[0] for call in route.generate.call_args_list], ["grok", "openai"])
-        self.assertLess(route.events.index(("rescue_completed", True)), route.events.index(("generated", "grok")))
-        self.assertEqual(route.metadata.call_count, 6)
+        self.assertFalse(metadata['final_generation_rescue_allowed'])
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_search_limit')
+        self.assertTrue(metadata['final_image_failure'])
+        route.generate.assert_not_called()
+        self.assertEqual(route.metadata.call_count, 5)
 
     def test_strict_attribution_failure_tries_next_strict_candidate(self) -> None:
         first, second = stock("pexels", "121", 0.95), stock("pexels", "122", 0.90)
@@ -349,28 +351,31 @@ class FeaturedStockRescueTests(unittest.TestCase):
     def generated(provider: str):
         return b"generated", f"{provider}.jpg", {"provider": "grok-image" if provider == "grok" else "openai", "credit_text": ""}
 
-    def test_required_grok_rescue_waits_for_completed_emergency_after_edge_failure(self) -> None:
+    def test_required_grok_rescue_is_blocked_after_edge_failure(self) -> None:
+        '''A blocked provider cannot count as an empty result, even with no safe local options.'''
         unsafe = stock("pexels", "161", 0.60)
         unsafe.license_name = "unknown"
         providers = [FixtureProvider("pexels", [unsafe]), FixtureProvider("pixabay"),
                      FixtureProvider("openverse", failure=True), FixtureProvider("wikimedia")]
         with self.route(providers, require=True, generation_results={"grok": self.generated("grok")}) as route:
             media_id, metadata = self.upload()
-        self.assertEqual(media_id, 701)
+        self.assertIsNone(media_id)
         self.assertFalse(route.results[0].generation_allowed)
         self.assertFalse(route.results[0].all_available_providers_exhausted)
         self.assertEqual(metadata["emergency_candidates_available"], 0)
         self.assertTrue(metadata["emergency_completed"])
-        self.assertTrue(metadata["final_generation_rescue_allowed"])
-        self.assertEqual(metadata["final_image_source"], "grok-image")
-        self.assertFalse(metadata["final_image_failure"])
+        self.assertFalse(metadata['final_generation_rescue_allowed'])
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_provider_error')
+        self.assertEqual(metadata['generation_attempts'], [])
+        self.assertEqual(metadata['generation_succeeded'], '')
+        self.assertEqual(metadata['stock_library_status'], 'exhausted')
+        self.assertTrue(metadata['final_image_failure'])
         self.assertEqual(route.loader.calls, [])
-        self.assertLess(route.events.index(("rescue_completed", True)), route.events.index(("generated", "grok")))
-        self.assertEqual([call.args[0] for call in route.generate.call_args_list], ["grok"])
-        route.upload.assert_called_once()
+        route.generate.assert_not_called()
+        route.upload.assert_not_called()
 
     def test_required_stock_mode_grok_failure_uses_openai_even_normal_fallback_disabled(self) -> None:
-        with self.route([FixtureProvider("openverse", failure=True)], require=True, mode="stock", fallback_enabled=False,
+        with self.route([FixtureProvider('pexels')], require=True, mode='stock', fallback_enabled=False,
                         generation_results={"openai": self.generated("openai")}) as route:
             media_id, metadata = self.upload()
         self.assertEqual(media_id, 701)
@@ -382,9 +387,13 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertLess(route.events.index(("rescue_completed", True)), route.events.index(("generated", "grok")))
 
     def test_both_required_generators_failing_report_genuine_final_image_failure(self) -> None:
-        with self.route([FixtureProvider("openverse", failure=True)], require=True, fallback_enabled=False) as route, self.assertLogs(level="INFO") as logs:
+        '''Two attempts that return no bytes must report no generation or upload success.'''
+        with self.route([FixtureProvider('pexels')], require=True, fallback_enabled=False) as route, self.assertLogs(level='INFO') as logs:
             media_id, metadata = self.upload()
         self.assertIsNone(media_id)
+        self.assertEqual(metadata['generation_attempts'], ['grok', 'openai'])
+        self.assertEqual(metadata['generation_succeeded'], '')
+        self.assertIn('generation_attempts=grok,openai generation_succeeded=none', ' '.join(logs.output))
         self.assertEqual([call.args[0] for call in route.generate.call_args_list], ["grok", "openai"])
         self.assertTrue(metadata["final_generation_rescue_allowed"])
         self.assertTrue(metadata["final_image_failure"])
@@ -392,37 +401,76 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertIn("reason=final_image_failure", " ".join(logs.output))
         route.upload.assert_not_called()
 
-    def test_disabled_or_zero_budget_emergency_completes_before_required_generation(self) -> None:
+    def test_disabled_or_zero_budget_emergency_blocks_required_generation(self) -> None:
+        '''A skipped emergency phase cannot authorize a paid fallback.'''
         for enabled, limit in ((True, 0), (False, 10)):
             with self.subTest(enabled=enabled, limit=limit):
                 item = stock("pexels", "171", 0.69)
-                with self.route([FixtureProvider("pexels", [item]), FixtureProvider("openverse", failure=True)],
+                with self.route([FixtureProvider('pexels', [item])],
                                 require=True, rescue_enabled=enabled, rescue_limit=limit,
                                 generation_results={"grok": self.generated("grok")}) as route:
                     media_id, metadata = self.upload()
-                self.assertEqual(media_id, 701)
-                self.assertTrue(metadata["emergency_completed"])
-                self.assertTrue(metadata["final_generation_rescue_allowed"])
+                self.assertIsNone(media_id)
+                self.assertFalse(metadata['emergency_exhausted'])
+                self.assertFalse(metadata['final_generation_rescue_allowed'])
+                self.assertEqual(metadata['generation_blocked_reason'], 'stock_rescue_disabled')
                 self.assertEqual(metadata["emergency_download_attempts"], 0)
                 self.assertEqual(route.loader.calls, [])
-                self.assertLess(route.events.index(("rescue_completed", True)), route.events.index(("generated", "grok")))
+                route.generate.assert_not_called()
 
-    def test_all_stock_attribution_failures_finish_rescue_before_final_grok(self) -> None:
+    def test_unchecked_stock_after_rescue_limit_blocks_both_generation_paths(self) -> None:
+        '''One exhausted attempt does not rule out the next eligible stock image.'''
+        for required in (False, True):
+            first, pending = stock('pexels', '175', 0.70), stock('pexels', '176', 0.69)
+            loader = FixtureDownloader({
+                (first.provider, first.usable_url): ImageDownloadError('http_404'),
+            })
+            with (
+                self.subTest(required=required),
+                self.route([FixtureProvider('pexels', [first, pending])], require=required,
+                           downloader=loader, rescue_limit=1) as route,
+                patch.multiple(publisher, IMAGE_GENERATION_ON_PROVIDER_ERROR=True,
+                               IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED=False),
+            ):
+                media_id, metadata = self.upload()
+                self.assertIsNone(media_id)
+                self.assertEqual(loader.calls, [(first.provider, first.usable_url)])
+                self.assertTrue(metadata['stock_search_exhausted'])
+                self.assertTrue(metadata['emergency_completed'])
+                self.assertFalse(metadata['emergency_exhausted'])
+                self.assertEqual(metadata['stock_library_status'], 'exhausted')
+                self.assertEqual(metadata['generation_blocked_reason'], 'stock_rescue_incomplete')
+                route.generate.assert_not_called()
+
+    def test_missing_search_context_cannot_authorize_generation(self) -> None:
+        '''An exhausted boolean by itself cannot stand in for a search and rescue history.'''
+        with (
+            self.route([], require=True) as route,
+            patch.object(publisher, '_search_stock_image_content', return_value=(None, True)),
+        ):
+            media_id, metadata = self.upload()
+        self.assertIsNone(media_id)
+        self.assertFalse(metadata['emergency_exhausted'])
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_search_incomplete')
+        route.generate.assert_not_called()
+
+    def test_all_stock_attribution_failures_block_generation(self) -> None:
+        '''WordPress metadata failures must not trigger billing.'''
         strict, soft = stock("pexels", "181", 0.90), stock("pexels", "182", 0.69)
-        providers = [FixtureProvider("pexels", [strict, soft]), FixtureProvider("openverse", failure=True)]
+        providers = [FixtureProvider('pexels', [strict, soft])]
         with self.route(providers, require=True, generation_results={"grok": self.generated("grok")},
                         metadata_outcomes=[media.MediaMetadataError("metadata_update_failed"), media.MediaMetadataError("metadata_update_failed"), True]) as route:
             media_id, metadata = self.upload()
-        self.assertEqual(media_id, 703)
-        self.assertEqual(route.upload.call_count, 3)
-        self.assertEqual(route.metadata.call_count, 3)
+        self.assertIsNone(media_id)
+        self.assertEqual(route.upload.call_count, 2)
+        self.assertEqual(route.metadata.call_count, 2)
         self.assertEqual(route.loader.calls, [(strict.provider, strict.usable_url), (soft.provider, soft.usable_url)])
         self.assertFalse(metadata["strict_stock_selected"])
         self.assertFalse(metadata["emergency_selected"])
         self.assertTrue(metadata["emergency_completed"])
-        self.assertEqual(metadata["final_image_source"], "grok-image")
-        self.assertFalse(metadata["final_image_failure"])
-        self.assertLess(route.events.index(("rescue_completed", True)), route.events.index(("generated", "grok")))
+        self.assertFalse(metadata['emergency_exhausted'])
+        self.assertTrue(metadata['final_image_failure'])
+        route.generate.assert_not_called()
 
     def test_require_flag_false_preserves_provider_error_generation_block(self) -> None:
         with self.route([FixtureProvider("openverse", failure=True)], require=False,
@@ -436,7 +484,8 @@ class FeaturedStockRescueTests(unittest.TestCase):
         route.upload.assert_not_called()
 
     def test_wordpress_upload_failure_is_explicit_without_extra_generation(self) -> None:
-        with self.route([FixtureProvider("openverse", failure=True)], require=True,
+        '''Successful generation does not imply WordPress accepted the image.'''
+        with self.route([FixtureProvider('pexels')], require=True,
                         generation_results={"grok": self.generated("grok"), "openai": self.generated("openai")}) as route, self.assertLogs(level="INFO") as logs:
             route.upload.side_effect = RuntimeError("private-upload-secret")
             media_id, metadata = self.upload()
@@ -444,11 +493,16 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertTrue(metadata["final_image_failure"])
         self.assertIn("reason=final_image_failure", " ".join(logs.output))
         self.assertNotIn("private-upload-secret", " ".join(logs.output))
+        self.assertEqual(metadata['generation_attempts'], ['grok'])
+        self.assertEqual(metadata['generation_succeeded'], 'grok')
+        self.assertEqual(metadata['final_image_source'], '')
+        self.assertIn('generation_attempts=grok generation_succeeded=grok', ' '.join(logs.output))
         self.assertEqual([call.args[0] for call in route.generate.call_args_list], ["grok"])
         self.assertEqual(route.upload.call_count, 1)
 
     def test_generator_exception_is_sanitized_and_openai_fallback_continues(self) -> None:
-        with self.route([FixtureProvider("openverse", failure=True)], require=True,
+        '''Only OpenAI returns bytes after the Grok attempt fails.'''
+        with self.route([FixtureProvider('pexels')], require=True,
                         generation_results={"grok": RuntimeError("private-generator-secret"), "openai": self.generated("openai")}) as route, self.assertLogs(level="INFO") as logs:
             media_id, metadata = self.upload()
         self.assertEqual(media_id, 701)
@@ -456,6 +510,20 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertFalse(metadata["final_image_failure"])
         self.assertEqual([call.args[0] for call in route.generate.call_args_list], ["grok", "openai"])
         self.assertNotIn("private-generator-secret", " ".join(logs.output))
+        self.assertEqual(metadata['generation_attempts'], ['grok', 'openai'])
+        self.assertEqual(metadata['generation_succeeded'], 'openai')
+        self.assertIn('generation_attempts=grok,openai generation_succeeded=openai', ' '.join(logs.output))
+
+    def test_empty_generated_body_is_not_a_success(self) -> None:
+        '''An empty provider response must never count as a successful generation.'''
+        results = {'grok': (b'', 'empty.jpg', {'provider': 'grok-image'}), 'openai': self.generated('openai')}
+        with self.route([FixtureProvider('pexels')], generation_results=results) as route:
+            media_id, metadata = self.upload()
+        self.assertEqual(media_id, 701)
+        self.assertEqual(metadata['generation_attempts'], ['grok', 'openai'])
+        self.assertEqual(metadata['generation_succeeded'], 'openai')
+        self.assertEqual(metadata['final_image_source'], 'openai')
+        self.assertEqual(route.upload.call_count, 1)
 
     def test_source_first_failed_upload_continues_to_strict_stock(self) -> None:
         item = stock("pexels", "191", 0.90)

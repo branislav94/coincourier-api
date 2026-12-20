@@ -8,7 +8,7 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from config import (
@@ -36,6 +36,14 @@ _STOCK_FIELDS = (
     'creator_url', 'license_name', 'license_version', 'license_url', 'attribution_text',
     'content_sha256', 'perceptual_hash', 'width', 'height', 'stock_relevance',
 )
+
+
+@dataclass(frozen=True)
+class StockLibraryResult:
+    '''Only an exhausted search can authorize a paid fallback.'''
+
+    status: Literal['selected', 'exhausted', 'unavailable', 'check_limit', 'attachment_unavailable']
+    selected: tuple[int, dict[str, Any]] | None = None
 
 
 @dataclass
@@ -164,18 +172,22 @@ def _ranked(
 def reuse_published_stock(
     article: dict[str, Any], result: ImageSearchResult, *, same_origin: Callable[[str], bool],
     reject_crop: Callable[[bytes, dict[str, Any]], bool] | None = None,
-) -> tuple[int, dict[str, Any]] | None:
-    '''Reuse an existing attachment without mutating its caption, alt text or publication key.'''
+) -> StockLibraryResult:
+    '''Report whether an eligible attachment was found or every choice was ruled out.'''
     correlation = result.article_correlation_id or article_correlation_id(article)
     try:
         rows = PublicationRepository().recent_published_stock()
         choices = _ranked(rows, article, result, same_origin)
     except Exception as exc:
         logger.warning('[IMG-LIBRARY] article=%s unavailable error_type=%s', correlation, type(exc).__name__)
-        return None
+        return StockLibraryResult('unavailable')
+    unavailable = 0
     for photo in choices[:_MAX_ATTACHMENT_CHECKS]:
         crop = load_stock_attachment(photo.media_id, photo.metadata)
         if not crop:
+            # The read helper also returns None on timeouts. We cannot confirm
+            # exhaustion, but a later attachment can still supply the image.
+            unavailable += 1
             continue
         meta = {key: photo.metadata[key] for key in _STOCK_FIELDS if key in photo.metadata}
         meta.update(
@@ -190,9 +202,15 @@ def reuse_published_stock(
             '[IMG-LIBRARY] article=%s selected media_id=%s asset_key=%s relevance=%s',
             correlation, photo.media_id, photo.candidate.asset_key, meta['stock_relevance'],
         )
-        return photo.media_id, meta
+        return StockLibraryResult('selected', (photo.media_id, meta))
+    if len(choices) > _MAX_ATTACHMENT_CHECKS:
+        outcome = StockLibraryResult('check_limit')
+    elif unavailable:
+        outcome = StockLibraryResult('attachment_unavailable')
+    else:
+        outcome = StockLibraryResult('exhausted')
     logger.info(
-        '[IMG-LIBRARY] article=%s exhausted rows=%s eligible=%s checks=%s',
-        correlation, len(rows), len(choices), min(len(choices), _MAX_ATTACHMENT_CHECKS),
+        '[IMG-LIBRARY] article=%s %s rows=%s eligible=%s checks=%s unavailable=%s',
+        correlation, outcome.status, len(rows), len(choices), min(len(choices), _MAX_ATTACHMENT_CHECKS), unavailable,
     )
-    return None
+    return outcome

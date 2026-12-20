@@ -48,6 +48,16 @@ VALIDATION_REASONS = frozenset({
     "unsupported_format", "invalid_size", "dimensions_rejected", "orientation_rejected",
     "context_mismatch", VISION_CONTEXT_MISMATCH,
 })
+# A failed request does not prove a photo is unusable. Only known candidate-level
+# rejections can count towards exhaustion, including denied hotlink access.
+_PERMANENT_DOWNLOAD_REJECTIONS = frozenset({
+    'invalid_size', 'invalid_image', 'unsupported_format', 'dimensions', 'orientation',
+    'http_401', 'http_403', 'http_404', 'http_410',
+})
+_INCOMPLETE_VALIDATIONS = frozenset({
+    'validation_failed', 'attribution_persistence_failed', 'metadata_update_failed',
+    'media_metadata_failed', 'media_upload_failed',
+})
 # Same existing fail-closed publication bound; no attribution is truncated.
 MAX_REQUIRED_ATTRIBUTION_CHARS = 16_384
 CC_BY_CHANGE_NOTICE = "\nChanges: cropped and resized for publication."
@@ -63,7 +73,9 @@ def validation_outcome(value: bool | RescueValidationResult) -> tuple[bool, str]
         if value.accepted:
             return True, ""
         return False, value.reason if value.reason in VALIDATION_REASONS else "validation_failed"
-    return (True, "") if value is True else (False, "conversion_failed")
+    if value is True:
+        return True, ''
+    return False, 'conversion_failed' if value is False else 'validation_failed'
 
 
 def _public_http_url(value: str) -> bool:
@@ -233,7 +245,8 @@ def create_rescue_context(
             if not hard_reason:
                 hard_reason = stock_safety_reason(candidate, context)
         except Exception:
-            hard_reason = "required_fields"
+            context.incomplete = True
+            hard_reason = 'validation_failed'
         if hard_reason:
             logger.info(
                 "[IMG-RESCUE] excluded article=%s provider=%s asset_key=%s reason=%s",
@@ -273,6 +286,9 @@ def mark_soft_rejection(context: StockRescueContext, candidate: ImageCandidate, 
 
 
 def hard_fail_transport(context: StockRescueContext, candidate: ImageCandidate, reason: str) -> None:
+    '''Remove a transport while preserving any operational failure for the generation gate.'''
+    if reason in _INCOMPLETE_VALIDATIONS:
+        context.incomplete = True
     key = transport_key(candidate)
     context.failed_transports[key] = reason
     for entry in context.entries:
@@ -281,6 +297,15 @@ def hard_fail_transport(context: StockRescueContext, candidate: ImageCandidate, 
         if entry.candidate.usable_url == candidate.usable_url:
             entry.hard_reason = reason
             entry.downloaded = None
+
+
+def record_download_failure(context: StockRescueContext, candidate: ImageCandidate, error: Exception) -> None:
+    '''Share the strict and rescue classification without logging raw exception data.'''
+    if not isinstance(error, ImageDownloadError) or error.provider_unavailable or (
+        error.reason not in _PERMANENT_DOWNLOAD_REJECTIONS
+    ):
+        context.incomplete = True
+    hard_fail_transport(context, candidate, 'download_failed')
 
 
 def hard_fail_group(context: StockRescueContext, candidate: ImageCandidate, reason: str) -> None:
@@ -325,7 +350,8 @@ def _download_safety_reason(downloaded: DownloadedImage) -> str:
     return ""
 
 
-def emergency_summary(context: StockRescueContext | None) -> dict:
+def emergency_summary(context: StockRescueContext | None) -> dict[str, bool | int | str]:
+    '''Report whether the bounded stage finished and whether it proved exhaustion.'''
     return {
         "emergency_stock_rescue_attempted": bool(context and context.attempted),
         "emergency_candidates_available": context.candidates_available if context else 0,
@@ -336,6 +362,7 @@ def emergency_summary(context: StockRescueContext | None) -> dict:
         "emergency_selected_provider": context.selected_provider if context else "",
         "emergency_original_rejection_reason": context.original_rejection_reason if context else "",
         "emergency_completed": bool(context and context.completed),
+        'emergency_exhausted': bool(context and context.exhausted),
     }
 
 
@@ -387,6 +414,9 @@ def rescue_images(
             article_correlation_id=strict_result.article_correlation_id,
         )
     context.attempted = bool(enabled)
+    context.exhausted = False
+    if strict_result.provider_failures:
+        context.incomplete = True
     if not enabled:
         context.completed = True
         return ImageSearchResult(rescue_context=context, emergency_summary=emergency_summary(context))
@@ -414,7 +444,7 @@ def rescue_images(
                 route='rescue', correlation=context.article_correlation_id,
             )
         except Exception:
-            reason = "required_fields"
+            reason = 'validation_failed'
         if reason:
             hard_fail_transport(context, candidate, reason)
             continue
@@ -452,8 +482,8 @@ def rescue_images(
             )
             try:
                 downloaded = image_downloader.download(candidate)
-            except Exception:
-                hard_fail_transport(context, candidate, "download_failed")
+            except Exception as exc:
+                record_download_failure(context, candidate, exc)
                 logger.info(
                     "[IMG-RESCUE] rejected article=%s provider=%s asset_key=%s reason=download_failed",
                     context.article_correlation_id, candidate.provider, candidate.asset_key,
@@ -463,7 +493,7 @@ def rescue_images(
         try:
             reason = _download_safety_reason(downloaded)
         except Exception:
-            reason = "invalid_size"
+            reason = 'validation_failed'
         if reason:
             hard_fail_transport(context, candidate, reason)
             continue
@@ -497,7 +527,7 @@ def rescue_images(
             try:
                 accepted, reason = validation_outcome(post_download_validator(candidate, downloaded))
             except Exception:
-                accepted, reason = False, "conversion_failed"
+                accepted, reason = False, 'validation_failed'
             if not accepted:
                 if reason == VISION_CONTEXT_MISMATCH:
                     hard_fail_group(context, candidate, reason)
@@ -512,12 +542,18 @@ def rescue_images(
         context.selected_provider = candidate.provider
         context.original_rejection_reason = original_reason
         break
-    context.completed = selected is not None or not _ranked_pool(context) or context.candidate_attempts >= max(0, limit)
+    remaining = selected is None and bool(_ranked_pool(context))
+    context.completed = not remaining or context.candidate_attempts >= max(0, limit)
+    context.exhausted = (
+        selected is None and limit > 0 and not remaining and not context.incomplete
+        and bool(context.provider_precedence)
+    )
     summary = emergency_summary(context)
+    outcome = 'emergency_stock_exhausted' if context.exhausted else 'emergency_stock_incomplete'
     logger.info(
         "[IMG-RESCUE] terminal article=%s reason=%s selected_provider=%s selected_asset_key=%s "
         "emergency_stock_rescue=%s original_rejection=%s counters=%s",
-        context.article_correlation_id, "emergency_stock_selected" if selected else "emergency_stock_exhausted",
+        context.article_correlation_id, 'emergency_stock_selected' if selected else outcome,
         selected.provider if selected else "", selected.asset_key if selected else "",
         bool(selected), context.original_rejection_reason, summary,
     )

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from typing import Any, Protocol
 
 from .context import ORDINARY_WORD_PROJECTS, PROJECT_ALIASES, STRONG_CRYPTO_CONTEXT, _plain_text
-from .queries import MARKET_TERMS, normalize_terms
+from .queries import ETH_ZURICH, MARKET_TERMS, normalize_terms
 
 
 _ASSET_ALIASES = {
@@ -43,7 +43,7 @@ _KNOWN_ALIASES = frozenset().union(*_ASSET_ALIASES.values(), *_AMBIGUOUS_ASSETS.
 _DISTINCT_ALIASES = frozenset().union(*_ASSET_ALIASES.values())
 _ASSET_CUES = frozenset({'blockchain', 'coin', 'coins', 'cryptocurrency', 'crypto', 'ledger', 'protocol', 'token', 'tokens'})
 _TAPROOT_PROTOCOL = re.compile(
-    r'\b(?:pay[ -]to[ -]taproot|taproot[ -](?:address(?:es)?|outputs?|signatures?|transactions?|wallets?))\b',
+    r'\b(?:pay[ -]to[ -]taproot|taproot[ -](?:address(?:es)?|keys?|outputs?|signatures?|transactions?|wallets?))\b',
     re.I,
 )
 _TAPROOT_USERS = re.compile(r'\btaproot users?\b', re.I)
@@ -176,6 +176,7 @@ def subject_article_headline(article: dict[str, Any]) -> str:
 
 def _assets(text: str, *, tickers: frozenset[str] = frozenset()) -> set[str]:
     '''Resolve distinct ticker phrases before individual names, preserving explicit comparisons.'''
+    text = ETH_ZURICH.sub(' ', text)
     text = re.sub(r'\bbitcoin cash\b', 'BCH', text, flags=re.I)
     words = re.findall(r'[a-z0-9]+', text.lower())
     terms = set(words)

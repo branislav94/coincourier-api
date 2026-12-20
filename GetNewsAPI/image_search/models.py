@@ -128,6 +128,9 @@ class StockRescueContext:
     article_context: dict[str, str] = field(default_factory=dict)
     # Keep aliases even for candidates excluded before the first download.
     observed: list[ImageCandidate] = field(default_factory=list, repr=False)
+    # Keep incomplete checks across retries, even after their URLs leave the pool.
+    incomplete: bool = False
+    exhausted: bool = False
 
 
 @dataclass

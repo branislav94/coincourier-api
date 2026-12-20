@@ -11,6 +11,16 @@ STOPWORDS = {
 }
 REGULATION_TERMS = {"regulation", "regulatory", "law", "legal", "sec", "government", "policy"}
 MARKET_TERMS = {"etf", "liquidity", "market", "markets", "price", "trading", "outflow", "inflow"}
+ETH_ZURICH = re.compile(r'\bETH[\s-]+Z(?:u|ü|ue)rich\b', re.I)
+_AI_RESEARCH = re.compile(
+    r'\b(?:LLMs?|large language models?|neural networks?|artificial intelligence|machine learning)\b', re.I,
+)
+
+
+def university_research(title: str) -> bool:
+    '''Identify AI research without mistaking a university name for a ticker.'''
+    return bool(ETH_ZURICH.search(title) and _AI_RESEARCH.search(title)
+                and not re.search(r'\b(?:ETH|Ethereum|Ether)\b', ETH_ZURICH.sub(' ', title), re.I))
 
 
 def normalize_terms(text: str | None, *, max_terms: int | None = None) -> list[str]:
@@ -49,6 +59,8 @@ def _generic_query(article_terms: set[str]) -> str:
 
 def build_image_queries(article: dict[str, Any]) -> list[str]:
     """Match the V1 query construction while keeping it provider-neutral."""
+    if university_research(str(article.get('title') or '')):
+        return ['eth zurich university', 'artificial intelligence research', 'neural network diagram']
     queries: list[str] = []
     seo_terms = normalize_terms(str(article.get("seo_focus") or ""), max_terms=5)
     if seo_terms:

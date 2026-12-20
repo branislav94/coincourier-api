@@ -6,11 +6,11 @@ from typing import Any
 
 from .context import GENERIC_CONCEPTS, STRONG_CRYPTO_CONTEXT, SUPPORTING_CONTEXT
 from .models import ImageCandidate
-from .queries import MARKET_TERMS
+from .queries import ETH_ZURICH, MARKET_TERMS
 from .subject import depicts_wild_bird, subject_article_headline, subject_article_lead
 from .topic_relevance import (
-    conflicting_asset, crypto_image_match, crypto_story, depicts_primary_asset, descriptive_text,
-    misleading_asset_chart, primary_story_assets, specific_stock_topic,
+    conflicting_asset, crypto_image_match, crypto_story, depicted_assets, depicts_primary_asset, descriptive_text,
+    misleading_asset_chart, primary_market_graphic, primary_story_assets, specific_stock_topic,
 )
 
 
@@ -43,7 +43,20 @@ _MARKET_EVENT = re.compile(
 )
 _MARKET_ANALYSIS = re.compile(
     r'\b(?:price (?:outlooks?|forecasts?|targets?|predictions?|analysis)|technical analysis|'
-    r'(?:trading|market) (?:outlooks?|forecasts?|analysis|trends?))\b', re.I,
+    r'(?:trading|market) (?:outlooks?|forecasts?|analysis|trends?|updates?)|'
+    r'price (?:action|movement|jumps?|surges?|rallies|slips?|slumps?)|rall(?:y|ies)|'
+    r'(?:out|under)performs?|trad(?:es|ing) against|(?:support|resistance) levels?)\b|'
+    r'\b(?:jumps?|surges?|slides?|slips?|drops?|falls?|gains?|rises?|down|up)\s+\d+(?:\.\d+)?%|'
+    r'\b(?:hits?|breaks?|crosses?|reclaims?|tops?|reaches?|tests?)\s+(?:above |below )?\$\s*\d', re.I,
+)
+_ATM = re.compile(r'\b(?:ATMs?|cash machines?|cash kiosks?)\b', re.I)
+_AI_ILLUSTRATION = re.compile(
+    r'\b(?:neural networks?|artificial intelligence|machine learning|large language models?)\b'
+    r'.{0,35}\b(?:diagrams?|illustrations?|visuali[sz]ations?|models?)\b', re.I,
+)
+_WALLET_SECURITY = re.compile(
+    r'\b(?:crypto(?:currency)?|digital|hardware) wallets?\b.{0,40}\b(?:locks?|padlocks?|shields?|security)\b'
+    r'|\b(?:locks?|padlocks?|shields?)\b.{0,40}\b(?:crypto(?:currency)?|digital|hardware) wallets?\b', re.I,
 )
 _GRID_STRUCTURE = re.compile(
     r"\b(?:power (?:grids?|lines?)|(?:electric(?:al)?|power|transmission) towers?|transmission pylons?|substations?)\b",
@@ -94,18 +107,35 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
     headline, lead = subject_article_headline(article), subject_article_lead(article)
     story = f'{headline} {lead}'
     public = descriptive_text(candidate.photo_description, creator_name=candidate.creator_name)
-    if conflicting_asset(primary_story_assets(article), description, public) or misleading_asset_chart(article, description) or (
-        crypto_story(article) and depicts_wild_bird(description) and not depicts_wild_bird(story)
-    ):
+    if conflicting_asset(primary_story_assets(article), description, public):
         return 'relevance_no_subject_match'
 
     event = specific_stock_topic(article)
-    if _GENERIC_SCENE.search(description) and not _GENERIC_SCENE.search(story):
-        return 'relevance_no_subject_match'
+    # Check both provider copy and public alt before any direct-match shortcut.
+    # An asset mention in a headline does not justify unrelated market data.
+    focus = headline or lead
+    market = _MARKET_EVENT.search(focus) or _MARKET_ANALYSIS.search(focus)
+    for text in {description, public} - {''}:
+        if event == 'research' and depicted_assets(text):
+            return 'relevance_no_subject_match'
+        if misleading_asset_chart(article, text) or (not market and primary_market_graphic(text)):
+            return 'relevance_no_subject_match'
+        if _ATM.search(text) and not (_ATM.search(story) or re.search(r'\badoption\b', focus, re.I)):
+            return 'relevance_no_subject_match'
+        if depicts_wild_bird(text) and not depicts_wild_bird(story):
+            return 'relevance_no_subject_match'
+        if _GENERIC_SCENE.search(text) and not _GENERIC_SCENE.search(story):
+            return 'relevance_no_subject_match'
+    if event == 'research':
+        if ETH_ZURICH.search(description) and re.search(r'\b(?:campus|building|logo|university)\b', description, re.I):
+            return 'direct'
+        return 'thematic' if _AI_ILLUSTRATION.search(description) else 'relevance_no_subject_match'
+    if event in {'wallet', 'security'} and _WALLET_SECURITY.search(description):
+        return 'thematic'
     topic_match = crypto_image_match(article, description)
     if topic_match and depicts_primary_asset(article, description):
         return 'direct'
-    if _shares_named_subject(f'{headline}. {lead}', description):
+    if _shares_named_subject(ETH_ZURICH.sub(' ', f'{headline}. {lead}'), description):
         return 'direct'
     generic_chart = _TRADING_CHART.search(description) and (
         set(re.findall(r'[\w]+', description.lower())) <= _GENERIC_CHART_WORDS

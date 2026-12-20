@@ -9,8 +9,6 @@ from typing import Callable, Iterable
 
 from config import (
     IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE,
-    IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED,
-    IMAGE_GENERATION_ON_PROVIDER_ERROR,
     IMAGE_GLOBAL_CANDIDATE_LIMIT,
     IMAGE_LICENSE_ALLOWLIST,
     IMAGE_MIN_HEIGHT,
@@ -23,7 +21,7 @@ from .license_policy import ImageLicensePolicy
 from .models import DownloadedImage, ImageCandidate, ImageSearchResult, RescueValidationResult
 from .emergency import (
     VISION_CONTEXT_MISMATCH, create_rescue_context, emergency_summary, hard_fail_group, hard_fail_transport,
-    mark_soft_rejection, remember_download, validation_outcome,
+    mark_soft_rejection, record_download_failure, remember_download, validation_outcome,
 )
 from .provider import ImageSearchProvider, ProviderUnavailable
 from .queries import STOPWORDS, build_image_queries
@@ -54,6 +52,10 @@ def _fallback_query(article: dict) -> str:
     event = specific_stock_topic(article)
     if event == 'wallet':
         return 'cryptocurrency hardware wallet'
+    if event == 'security':
+        return 'cryptocurrency wallet security'
+    if event == 'research':
+        return 'machine learning illustration'
     if event == 'corporate':
         # A company logo or headquarters can qualify where generic coins cannot.
         for name in re.findall(r'\b[A-Z][a-zA-Z0-9]{2,}\b', subject_article_headline(article)):
@@ -395,7 +397,7 @@ def search_images(
         try:
             downloaded = image_downloader.download(candidate)
         except ImageDownloadError as exc:
-            hard_fail_transport(rescue_context, candidate, "download_failed")
+            record_download_failure(rescue_context, candidate, exc)
             reason = {
                 "dimensions": "dimensions_rejected", "orientation": "orientation_rejected",
             }.get(exc.reason, "download_failed")
@@ -435,7 +437,8 @@ def search_images(
             try:
                 download_accepted, validation_reason = validation_outcome(post_download_validator(candidate, downloaded))
             except Exception:
-                download_accepted, validation_reason = False, "conversion_failed"
+                rescue_context.incomplete = True
+                download_accepted, validation_reason = False, 'conversion_failed'
             if not download_accepted:
                 _reject(candidate, validation_reason, rejection_counts, provider_stats, correlation)
                 if validation_reason == VISION_CONTEXT_MISMATCH:
@@ -460,11 +463,9 @@ def search_images(
         provider_stats[candidate.provider]["selected"] = 1
         break
 
-    exhausted = bool(provider_list) and selected is None and not failures and not budget_exhausted
-    generation_allowed = selected is None and (
-        not IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED
-        or exhausted
-        or IMAGE_GENERATION_ON_PROVIDER_ERROR
+    exhausted = (
+        bool(provider_list) and selected is None and not failures and not budget_exhausted
+        and not rescue_context.incomplete
     )
     for name, stats in provider_stats.items():
         reuse_count = sum(
@@ -479,15 +480,16 @@ def search_images(
         logger.info("[IMG-V2] provider_summary article=%s provider=%s counts=%s", correlation, name, stats)
     outcome = (
         "selected" if selected else "search_budget_exhausted" if budget_exhausted
-        else "provider_failed" if failures else "all_providers_exhausted"
+        else 'provider_failed' if failures else 'stock_check_incomplete' if rescue_context.incomplete
+        else 'all_providers_exhausted'
     )
     logger.info(
         "[IMG-V2] terminal article=%s reason=%s providers_attempted=%s provider_failures=%s "
         "selected_provider=%s selected_asset_key=%s all_available_providers_exhausted=%s "
-        "search_budget_exhausted=%s generation_allowed=%s",
+        'search_budget_exhausted=%s',
         correlation, outcome, provider_names, failures,
         selected.provider if selected else "", selected.asset_key if selected else "",
-        exhausted, budget_exhausted, generation_allowed,
+        exhausted, budget_exhausted,
     )
     return ImageSearchResult(
         candidate=selected,
@@ -499,7 +501,9 @@ def search_images(
         search_budget_exhausted=budget_exhausted,
         provider_stats=provider_stats,
         article_correlation_id=correlation,
-        generation_allowed=generation_allowed,
+        # Compatibility for strict-only consumers. The publisher separately
+        # requires completed rescue and WordPress history checks.
+        generation_allowed=exhausted,
         rescue_context=rescue_context,
         emergency_summary=emergency_summary(rescue_context),
     )

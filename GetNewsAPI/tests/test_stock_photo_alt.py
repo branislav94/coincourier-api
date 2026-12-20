@@ -23,6 +23,7 @@ from image_search import emergency, registry, selection
 import stock_images
 from image_search.downloader import ImageDownloader
 from image_search.models import DownloadedImage
+from image_search.photo_description import normalize_photo_description, photo_subject_from_tags
 from image_search.providers.pexels import PexelsProvider
 from image_search.providers.pixabay import PixabayProvider
 from image_search.providers.wikimedia import WikimediaProvider
@@ -104,7 +105,7 @@ class StockPhotoAltTests(unittest.TestCase):
 
     def publish_stock(
         self, item: dict[str, Any], *, provider: str = 'pixabay', engine: str = 'v2',
-        threshold: float = 0.0,
+        threshold: float = 0.0, article: dict[str, Any] = ARTICLE,
     ) -> tuple[dict[str, Any], dict[str, str], FixtureResponses | PayloadClient, Mock]:
         '''Run stock adapters, selection, hero cropping, and media POSTs offline.'''
         client = (
@@ -161,7 +162,7 @@ class StockPhotoAltTests(unittest.TestCase):
                 download = stack.enter_context(patch.object(
                     publisher.requests, 'get', return_value=Mock(content=jpeg),
                 ))
-            metadata, details = self.upload(stack)
+            metadata, details = self.upload(stack, article)
         return metadata, details, client, download
 
     def test_post_6657_uses_visual_tag_and_keeps_selection_downloads_and_credit(self) -> None:
@@ -210,6 +211,43 @@ class StockPhotoAltTests(unittest.TestCase):
                     if engine == 'v2':
                         self.assertEqual(download.call_args.args[1].subject_text, tags)
                     self.assertEqual(details['alt_text'], expected)
+
+    def test_pixabay_uses_the_photo_subject_instead_of_a_loaded_or_incomplete_tag(self) -> None:
+        '''Replay observed bad public alts with representative tag lists, retaining credits.'''
+        article = {
+            'id': 7644, 'title': 'Glassnode Reports 42 Million ETH in Exposed-Key Accounts',
+            'seo_focus': 'Ethereum public keys', 'hashtags': 'Ethereum, ETH',
+        }
+        for asset_id, tags in (
+            (3409641, 'Ethereum, cryptocurrency, black money, stock market'),
+            (3818347, 'Ethereum, the value of the, digital currency'),
+        ):
+            hit = pixabay_hit(asset_id, tags)
+            source = hit['pageURL']
+            credit = f'Image by {CREATOR} on Pixabay: {source}'
+            for engine, threshold in (('v1', 0.0), ('v2', 0.0), ('v2', 1.0)):
+                with self.subTest(asset=asset_id, engine=engine, threshold=threshold):
+                    metadata, details, _, download = self.publish_stock(
+                        hit, engine=engine, threshold=threshold, article=article,
+                    )
+                    self.assertEqual(details, {'alt_text': 'Ethereum', 'caption': credit, 'description': credit})
+                    self.assertEqual(metadata['photo_description'], 'Ethereum')
+                    self.assertEqual(metadata['credit_text'], credit)
+                    if engine == 'v2':
+                        self.assertEqual(download.call_args.args[1].subject_text, tags)
+                        self.assertEqual(metadata['emergency_selected'], threshold == 1.0)
+
+    def test_weak_tags_do_not_invent_a_subject_or_hide_a_contradictory_asset(self) -> None:
+        '''Preserve a complete caption and expose asset conflicts to the relevance check.'''
+        for value in ('Black&nbsp;money.', 'the value of the', 'A close-up of', 'Image of the. Photo by C'):
+            with self.subTest(value=value):
+                self.assertEqual(normalize_photo_description(value), '')
+        self.assertEqual(photo_subject_from_tags('black money, copy space, the value of the'), '')
+        self.assertEqual(photo_subject_from_tags('digital currency, copy space'), 'digital currency')
+        self.assertEqual(photo_subject_from_tags('Ethereum, stock market, Bitcoin coin'), 'Bitcoin coin')
+        self.assertEqual(photo_subject_from_tags('Bitcoin, digital currency, Bitcoin on a desk'), 'Bitcoin on a desk')
+        self.assertEqual(normalize_photo_description('Black money clip on a desk'), 'Black money clip on a desk')
+        self.assertEqual(normalize_photo_description('The value of the coin'), 'The value of the coin')
 
     def test_wikimedia_description_and_object_name_are_separate_from_attribution_and_ranking(self) -> None:
         for object_name, description, expected in (

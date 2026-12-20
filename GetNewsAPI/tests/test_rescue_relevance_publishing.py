@@ -385,35 +385,28 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
         self.assertEqual(enabled.media_details['alt_text'], incident.focus)
         enabled.generation.assert_called_once()
 
-    def test_exhaustion_respects_provider_error_and_required_image_fallback(self) -> None:
+    def test_provider_error_always_blocks_paid_stock_fallback(self) -> None:
+        '''A rejected bird plus an unavailable provider does not prove exhaustion.'''
         incident = INCIDENTS[0]
         article = incident.article()
-        for require_featured, allow_provider_error, generated, providers_called in (
-            (False, False, True, []),
-            (False, True, True, ['grok']),
-            (True, False, False, ['grok', 'openai']),
-        ):
+        for require_featured, allow_provider_error in ((False, False), (False, True), (True, False), (True, True)):
             with self.subTest(require_featured=require_featured, allow_provider_error=allow_provider_error):
                 result = self.publish_fixture(
                     article, hits=(incident.hit(),), scores={incident.asset: BELOW_THRESHOLD_SCORE},
-                    require_featured=require_featured, failed_provider=True, generated=generated,
+                    require_featured=require_featured, failed_provider=True, generated=True,
                     allow_generation_on_provider_error=allow_provider_error,
                 )
                 self.assert_relevance_skip(result, article, incident.asset_id, 'relevance_no_subject_match')
                 self.assertIn('openverse', result.strict.provider_failures)
                 self.assertFalse(result.strict.all_available_providers_exhausted)
                 self.assertEqual(result.downloads, [])
-                self.assertEqual([call.args[0] for call in result.generation.call_args_list], providers_called)
+                result.generation.assert_not_called()
                 self.assertTrue(result.metadata['emergency_completed'])
-                self.assertEqual(result.metadata['final_generation_rescue_allowed'], require_featured)
-                if allow_provider_error:
-                    self.assertEqual(result.metadata['provider'], 'grok')
-                    self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
-                    self.assertFalse(result.metadata['final_image_failure'])
-                else:
-                    self.assertEqual(result.media_details, {})
-                    self.assertNotIn('featured_media', result.post_payload)
-                    self.assertTrue(result.metadata['final_image_failure'])
+                self.assertFalse(result.metadata['final_generation_rescue_allowed'])
+                self.assertEqual(result.metadata['generation_blocked_reason'], 'stock_provider_error')
+                self.assertEqual(result.media_details, {})
+                self.assertNotIn('featured_media', result.post_payload)
+                self.assertTrue(result.metadata['final_image_failure'])
 
     def test_high_scoring_bird_loses_to_a_relevant_stock_photo_before_generation(self) -> None:
         '''Use the same WordPress publication path and credit the selected photo.'''

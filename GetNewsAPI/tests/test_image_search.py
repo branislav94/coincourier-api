@@ -1105,8 +1105,10 @@ class SelectionAndReuseTests(unittest.TestCase):
 
 class PublisherRoutingTests(unittest.TestCase):
     def setUp(self) -> None:
+        self.enterContext(patch.object(publish_to_wp.PublicationRepository, 'recent_published_stock', return_value=[]))
         self.routing = patch.multiple(
             publish_to_wp,
+            IMAGE_STOCK_LIBRARY_REUSE_ENABLED=True,
             IMAGE_SEARCH_ENGINE="v2",
             IMAGE_SOURCE_MODE="hybrid",
             IMAGE_SOURCE_PRIORITY="stock_first",
@@ -1175,8 +1177,11 @@ class PublisherRoutingTests(unittest.TestCase):
     def test_generated_fallback_reached_only_after_valid_exhaustion(self) -> None:
         response = Mock()
         response.json.return_value = {"id": 78}
+        empty = search_images(
+            ARTICLE, providers=[StaticProvider('openverse', [])], local_usage=[], recent_wp_usage=[],
+        )
         with (
-            patch.object(publish_to_wp, "_search_stock_image_content", return_value=(None, True)),
+            patch.object(publish_to_wp, 'search_images', return_value=empty),
             patch.object(publish_to_wp, "_generated_image_content", return_value=self._selected("grok")) as generated,
             patch.object(publish_to_wp, "_post_with_retries", return_value=response),
         ):
@@ -1209,11 +1214,7 @@ class PublisherRoutingTests(unittest.TestCase):
         response = Mock()
         response.json.return_value = {"id": 79}
         with (
-            patch.object(
-                publish_to_wp,
-                "_search_stock_image_content",
-                return_value=(None, search_result.all_available_providers_exhausted),
-            ),
+            patch.object(publish_to_wp, 'search_images', return_value=search_result),
             patch.object(
                 publish_to_wp,
                 "_generated_image_content",

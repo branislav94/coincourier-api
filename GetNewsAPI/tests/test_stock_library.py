@@ -53,7 +53,7 @@ class StockLibraryTests(unittest.TestCase):
         return library.reuse_published_stock(
             ARTICLE if article is None else article, ImageSearchResult(rescue_context=context),
             same_origin=lambda url: url.startswith('https://dev.example/'),
-        )
+        ).selected
 
     def test_direct_then_least_recent_last_use_per_asset(self) -> None:
         '''A recent repeat outranks neither an older direct match nor its own last use.'''
@@ -130,8 +130,8 @@ class StockLibraryTests(unittest.TestCase):
         self.assertIsNone(self._select(_row(1), _row(2), _row(3), _row(3), _row(4)))
         self.assertEqual([call.args[0] for call in self.read.call_args_list], [4, 3, 2])
 
-    def test_database_failure_permits_fallback_without_leaking_details(self) -> None:
-        '''A library outage leaves existing last-resort generation available.'''
+    def test_database_failure_is_reported_without_leaking_details(self) -> None:
+        '''A failed history read yields no attachment or sensitive details.'''
         self.history.side_effect = RuntimeError('confidential connection details')
         with self.assertLogs(library.logger, level='WARNING') as records:
             self.assertIsNone(self._select())
