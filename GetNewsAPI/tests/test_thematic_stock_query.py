@@ -43,7 +43,8 @@ class ThematicStockQueryTests(unittest.TestCase):
     '''Exercise the extra search through the same ranking, download and rescue paths.'''
 
     def search(self, providers: list[FixtureProvider], *, article: dict[str, str] | None = None,
-               enabled: bool = True, limit: int = 50) -> ImageSearchResult:
+               enabled: bool = True, limit: int = 50,
+               local_usage: list[dict[str, str]] | None = None) -> ImageSearchResult:
         '''Use deterministic scores and record every strict or rescue download.'''
         self.downloader = FixtureDownloader()
 
@@ -55,7 +56,7 @@ class ThematicStockQueryTests(unittest.TestCase):
                 patch.object(selection, 'score_candidate', side_effect=fixture_score):
             return selection.search_images(
                 article or ARTICLE, providers=providers, downloader=self.downloader,
-                local_usage=[], recent_wp_usage=[], global_candidate_limit=limit,
+                local_usage=local_usage or [], recent_wp_usage=[], global_candidate_limit=limit,
             )
 
     def test_staking_token_sale_uses_thematic_query_without_accepting_an_eth_chart(self) -> None:
@@ -109,6 +110,19 @@ class ThematicStockQueryTests(unittest.TestCase):
         self.assertIsNone(result.candidate)
         with patch.object(emergency, 'IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True):
             self.assertIs(emergency.rescue_images(result).candidate, good)
+
+    def test_only_recent_stock_in_first_round_leaves_room_for_a_fresh_thematic_photo(self) -> None:
+        '''A high-scoring duplicate cannot suppress discovery or spend the only download.'''
+        queries = build_image_queries(ARTICLE)
+        recent = photo('pexels', '15', 'Cryptocurrency coin', score=0.99)
+        fresh = photo('pexels', '16', 'Cryptocurrency coin', score=0.85)
+        provider = QueryProvider('pexels', {queries[0]: [recent], THEMATIC_QUERY: [fresh]})
+        result = self.search([provider], local_usage=[{'asset_key': recent.asset_key}], limit=1)
+        self.assertEqual(provider.calls, [*queries, THEMATIC_QUERY])
+        self.assertEqual(result.rejection_counts['local_history_identity_reuse'], 1)
+        self.assertIs(result.candidate, fresh)
+        self.assertEqual(fresh.metadata['stock_relevance'], 'thematic')
+        self.assertEqual(self.downloader.calls, [('pexels', fresh.usable_url)])
 
     def test_final_query_does_not_reintroduce_an_alias_of_a_rejected_photo(self) -> None:
         queries = build_image_queries(ARTICLE)

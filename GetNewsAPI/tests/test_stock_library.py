@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import hashlib
+from datetime import datetime
 import json
 import unittest
 from typing import Any
 from unittest.mock import patch
 
 from image_search.models import ImageSearchResult, StockRescueContext
+from image_search.reuse import UsageIndex
 from publishing.wordpress import stock_library as library
 
 from .test_featured_image_rescue import ARTICLE, stock
@@ -31,9 +33,17 @@ def _row(
         'width': 1600, 'height': 900, 'query': 'Bitcoin', 'score': 0.94, **fields,
     }
     return {
+        'stock_used_at': '2020-01-01',
         'wp_media_id': media, 'wp_post_url': 'https://dev.example/post/',
         'wp_media_metadata_json': json.dumps(metadata),
     }
+
+
+def _history(*rows: dict[str, Any]) -> library.StockHistory:
+    '''Build the same index used by the publisher with a fixed UTC boundary.'''
+    return library.index_stock_history(
+        list(rows), lambda url: url.startswith('https://dev.example/'), datetime(2026, 12, 1), 'test',
+    )
 
 
 class StockLibraryTests(unittest.TestCase):
@@ -52,7 +62,7 @@ class StockLibraryTests(unittest.TestCase):
         self.history.return_value = list(rows)
         return library.reuse_published_stock(
             ARTICLE if article is None else article, ImageSearchResult(rescue_context=context),
-            same_origin=lambda url: url.startswith('https://dev.example/'),
+            history=library.load_stock_history(lambda url: url.startswith('https://dev.example/'), 'test'),
         ).selected
 
     def test_direct_then_least_recent_last_use_per_asset(self) -> None:
@@ -138,3 +148,44 @@ class StockLibraryTests(unittest.TestCase):
         self.assertIn('RuntimeError', records.output[0])
         self.assertNotIn('confidential', records.output[0])
         self.read.assert_not_called()
+
+    def test_recent_media_blocks_old_metadata_after_restart(self) -> None:
+        '''A later use with lost credit information still resets the attachment cooldown.'''
+        old = _row(1)
+        recent = {**old, 'stock_used_at': '2026-12-10', 'wp_media_metadata_json': None}
+        history = _history(recent, old)
+        self.assertTrue(history.recent.identity_reason(stock('pexels', '1', 0.95)))
+        self.assertIsNone(library.reuse_published_stock(ARTICLE, ImageSearchResult(), history=history).selected)
+        self.read.assert_not_called()
+
+    def test_live_alias_cannot_bridge_to_a_recent_library_photo(self) -> None:
+        '''A provider alias connecting two different media IDs preserves the most recent use.'''
+        bridge = stock('pexels', '1', 0.9)
+        bridge.identity_aliases = ['pexels:2']
+        bridge.subject_text = bridge.photo_description = 'Bitcoin coin'
+        history = _history({**_row(2), 'stock_used_at': '2026-12-10'}, _row(1))
+        result = ImageSearchResult(rescue_context=StockRescueContext(observed=[bridge]))
+        self.assertIsNone(library.reuse_published_stock(ARTICLE, result, history=history).selected)
+        self.read.assert_not_called()
+
+    def test_recent_content_and_attachment_ids_outweigh_library_age(self) -> None:
+        '''Local hashes and WordPress IDs protect against duplicates across providers.'''
+        recent = UsageIndex([{'content_sha256': 'a' * 64, 'perceptual_hash': 'ff00000000000000'}], [{'ID': 3}])
+        context = StockRescueContext(recent=recent)
+        selected = self._select(
+            _row(4), _row(3), _row(2, perceptual_hash='ff0000000000001f'),
+            _row(1, 'bitcoin', provider='pixabay', content_sha256='a' * 64), context=context,
+        )
+        self.assertIsNotNone(selected)
+        assert selected is not None
+        self.assertEqual(selected[0], 4)
+        self.assertEqual([call.args[0] for call in self.read.call_args_list], [4])
+
+    def test_legacy_crop_is_compared_to_recent_prepared_bytes(self) -> None:
+        '''An old attachment without a stored crop hash must still clear the cooldown.'''
+        current = {**_row(2, prepared_sha256=hashlib.sha256(b'crop').hexdigest()), 'stock_used_at': '2026-12-10'}
+        history = _history(current, _row(1))
+        outcome = library.reuse_published_stock(ARTICLE, ImageSearchResult(), history=history)
+        self.assertEqual(outcome.status, 'exhausted')
+        self.assertIsNone(outcome.selected)
+        self.assertEqual([call.args[0] for call in self.read.call_args_list], [1])

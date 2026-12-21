@@ -3,9 +3,10 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import re
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import mysql.connector
 
@@ -16,7 +17,6 @@ from config import (
     WP_DB_CONFIG,
 )
 
-from .downloader import perceptual_hash_distance
 from .commons_identity import commons_identities, commons_identities_from_text
 from .models import DownloadedImage, ImageCandidate
 
@@ -99,6 +99,7 @@ def record_image_usage(meta: dict[str, Any], post_id: int, title: str) -> None:
         "identity_aliases": sorted(_string_aliases(meta.get("identity_aliases"))),
         "source_page_url": source_page,
         "image_url_hash": meta.get("image_url_hash") or _image_url_hash(image_url),
+        'prepared_sha256': meta.get('prepared_sha256') or '',
         "content_sha256": meta.get("content_sha256") or "",
         "perceptual_hash": meta.get("perceptual_hash") or "",
         "creator_name": meta.get("creator_name") or meta.get("credit_name") or "",
@@ -143,6 +144,10 @@ def _history_identity_values(entry: dict[str, Any]) -> set[str]:
         str(entry.get(key) or "")
         for key in ("asset_key", "canonical_source", "source_page_url", "credit_url", "image_url")
     } | _string_aliases(entry.get("identity_aliases"))
+    provider = entry.get('provider')
+    asset = entry.get('asset_id') or entry.get('provider_asset_id')
+    if provider and asset:
+        values.add(f'{provider}:{asset}')
     values.discard("")
     source = entry.get("source") or ("wikimedia" if entry.get("provider") == "wikimedia" else "")
     foreign_id = entry.get("foreign_identifier") or (entry.get("asset_id") if entry.get("provider") == "wikimedia" else "")
@@ -153,52 +158,26 @@ def candidate_recent_local_usage(
     candidate: ImageCandidate,
     entries: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    candidate_hash = _image_url_hash(candidate.usable_url)
-    identities = candidate_identity_values(candidate)
-    for entry in entries:
-        if identities & _history_identity_values(entry):
-            return entry
-        if entry.get("image_url_hash") and entry.get("image_url_hash") == candidate_hash:
-            return entry
-    return None
+    '''Return the matching row for callers that need the original record.'''
+    return next((row for row in entries if UsageIndex([row], []).identity_reason(candidate)), None)
 
 
 def downloaded_recent_local_usage(
     downloaded: DownloadedImage,
     entries: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    for entry in entries:
-        if entry.get("content_sha256") and entry.get("content_sha256") == downloaded.content_sha256:
-            return entry
-        distance = perceptual_hash_distance(
-            str(entry.get("perceptual_hash") or ""),
-            downloaded.perceptual_hash,
-        )
-        if distance is not None and distance <= PHASH_REUSE_DISTANCE:
-            return entry
-    return None
+    '''Return the first matching file or perceptual hash.'''
+    return next((row for row in entries if UsageIndex([row], []).content_reason(
+        downloaded.content_sha256, downloaded.perceptual_hash,
+    )), None)
 
 
 def candidate_recent_wp_usage(
     candidate: ImageCandidate,
     rows: list[dict[str, Any]],
 ) -> dict[str, Any] | None:
-    terms = candidate_identity_values(candidate)
-    commons_terms = commons_identities(*terms)
-    for row in rows:
-        blob = " ".join(str(row.get(key) or "") for key in ("post_excerpt", "post_content", "guid"))
-        # Commons comparisons use parsed complete identities rather than numeric
-        # substrings (wikimedia:12 must not match wikimedia:123).
-        if commons_terms & commons_identities_from_text(blob):
-            return row
-        ordinary_terms = {
-            term for term in terms
-            if not commons_identities(term)
-            and not (commons_terms and term[:5].lower() == "file:")
-        }
-        if any(term in blob for term in ordinary_terms):
-            return row
-    return None
+    '''Return a matching WordPress attachment row, preserving complete Commons IDs.'''
+    return next((row for row in rows if UsageIndex([], [row]).identity_reason(candidate)), None)
 
 
 def _get_wp_prefix(conn: Any) -> str:
@@ -235,3 +214,57 @@ def load_recent_wp_image_usage() -> list[dict[str, Any]]:
     except Exception:
         logger.warning("[IMG-V2] WP-history reuse check failed; using local image usage only", exc_info=True)
         return []
+
+
+class UsageIndex:
+    '''Index provider aliases and content once per article, including older shared media.'''
+
+    def __init__(
+        self, entries: list[dict[str, Any]], wp_rows: list[dict[str, Any]], *,
+        source: Literal['local_history', 'published_stock'] = 'local_history',
+    ) -> None:
+        '''Preserve V1 credits and Commons identities without matching partial page IDs.'''
+        self.source = source
+        self.identities: set[str] = set()
+        self.sha: set[str] = set()
+        self.hashes: set[int] = set()
+        for entry in entries:
+            self.identities.update(_history_identity_values(entry))
+            if entry.get('image_url_hash'):
+                self.identities.add(str(entry['image_url_hash']))
+            for key in ('content_sha256', 'prepared_sha256'):
+                if entry.get(key):
+                    self.sha.add(str(entry[key]))
+            fingerprint = str(entry.get('perceptual_hash') or '')
+            if re.fullmatch(r'[0-9a-fA-F]{16}', fingerprint):
+                self.hashes.add(int(fingerprint, 16))
+        self.wp_ids = {row.get('ID') for row in wp_rows}
+        self.wp_text = '\n'.join(
+            ' '.join(str(row.get(key) or '') for key in ('post_excerpt', 'post_content', 'guid'))
+            for row in wp_rows
+        )
+        self.commons = commons_identities_from_text(self.wp_text)
+
+    def identity_reason(self, candidate: ImageCandidate) -> str:
+        '''Do not repeat a known photo under a different URL or provider.'''
+        terms = candidate_identity_values(candidate)
+        if self.identities & terms or _image_url_hash(candidate.usable_url) in self.identities:
+            return f'{self.source}_identity_reuse'
+        if self.wp_text:
+            aliases = commons_identities(*terms)
+            if aliases & self.commons or any(
+                term in self.wp_text for term in terms
+                if not commons_identities(term) and not (aliases and term[:5].lower() == 'file:')
+            ):
+                return 'wordpress_history_reuse'
+        return ''
+
+    def content_reason(self, sha: str | None, fingerprint: str | None) -> str:
+        '''Recognize a new delivery of the same photo, including re-encodings.'''
+        if isinstance(sha, str) and sha and sha in self.sha:
+            return f'{self.source}_sha_reuse'
+        if isinstance(fingerprint, str) and re.fullmatch(r'[0-9a-fA-F]{16}', fingerprint):
+            value = int(fingerprint, 16)
+            if any((value ^ previous).bit_count() <= PHASH_REUSE_DISTANCE for previous in self.hashes):
+                return f'{self.source}_dhash_reuse'
+        return ''

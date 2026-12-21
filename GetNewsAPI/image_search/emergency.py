@@ -24,10 +24,7 @@ from .models import (
     DownloadedImage, ImageCandidate, ImageSearchResult, RescueValidationResult,
     StockRescueCandidate, StockRescueContext,
 )
-from .reuse import (
-    candidate_identity_values, candidate_recent_local_usage, candidate_recent_wp_usage,
-    downloaded_recent_local_usage,
-)
+from .reuse import UsageIndex, candidate_identity_values
 from .scoring import rank_candidates
 from .context import context_rejection_reason, image_article_context
 from .subject import subject_article_lead
@@ -37,16 +34,12 @@ from .rescue_relevance import rescue_relevance_match
 
 logger = logging.getLogger(__name__)
 VISION_CONTEXT_MISMATCH = "vision_context_mismatch"
-SOFT_REASONS = frozenset({
-    "score_below_threshold", "local_history_identity_reuse", "wordpress_history_reuse",
-    "local_history_sha_reuse", "local_history_dhash_reuse",
-})
 VALIDATION_REASONS = frozenset({
     "conversion_failed", "attribution_persistence_failed", "attribution_missing",
     "attribution_too_large", "metadata_update_failed", "media_metadata_failed",
     "media_upload_failed", "license_rejected", "required_fields", "invalid_original_url",
     "unsupported_format", "invalid_size", "dimensions_rejected", "orientation_rejected",
-    "context_mismatch", VISION_CONTEXT_MISMATCH,
+    'context_mismatch', 'duplicate_content', VISION_CONTEXT_MISMATCH,
 })
 # A failed request does not prove a photo is unusable. Only known candidate-level
 # rejections can count towards exhaustion, including denied hotlink access.
@@ -182,7 +175,8 @@ def _log_relevance_exclusion(context: StockRescueContext, candidate: ImageCandid
 def create_rescue_context(
     candidates: list[ImageCandidate], *, provider_precedence: tuple[str, ...],
     downloader: ImageDownloader, license_policy: ImageLicensePolicy,
-    local_usage: list[dict], recent_wp_usage: list[dict], article_correlation_id: str,
+    article_correlation_id: str, recent: UsageIndex | None = None, published: UsageIndex | None = None,
+    local_usage: list[dict] | None = None, recent_wp_usage: list[dict] | None = None,
     article_context: dict | None = None, thematic_ids: set[int] | None = None,
 ) -> StockRescueContext:
     """Check every observed candidate independently of its relevance score."""
@@ -195,7 +189,7 @@ def create_rescue_context(
         observed=list(candidates),
         provider_precedence=provider_precedence, downloader=downloader,
         license_policy=license_policy, article_correlation_id=article_correlation_id,
-        local_usage=list(local_usage),
+        recent=recent or UsageIndex(local_usage or [], recent_wp_usage or []), published=published,
         article_context=retained_context,
     )
     subject_rejected = rejected_subject_assets(
@@ -220,10 +214,10 @@ def create_rescue_context(
     for index, candidate in enumerate(candidates):
         root = find(index)
         context.candidate_groups[id(candidate)] = root
-        if candidate_recent_local_usage(candidate, local_usage):
-            group_reuse[root] = "local_history_identity_reuse"
-        elif candidate_recent_wp_usage(candidate, recent_wp_usage) and root not in group_reuse:
-            group_reuse[root] = "wordpress_history_reuse"
+        for history in (context.recent, context.published):
+            if history and (reason := history.identity_reason(candidate)):
+                group_reuse[root] = reason
+                break
     # Every delivery in a known asset group shares the rescue subject decision.
     subject_rejected_groups = {
         context.candidate_groups[id(candidate)] for candidate in candidates
@@ -260,9 +254,12 @@ def create_rescue_context(
         if candidate.final_score < candidate.provider_threshold:
             reasons.append("score_below_threshold")
         if root in group_reuse:
-            reasons.append(group_reuse[root])
+            logger.info(
+                '[IMG-RESCUE] excluded article=%s provider=%s asset_key=%s reason=%s',
+                article_correlation_id, candidate.provider, candidate.asset_key, group_reuse[root],
+            )
         context.entries.append(StockRescueCandidate(
-            candidate, tuple(reasons), group_index=root,
+            candidate, tuple(reasons), hard_reason=group_reuse.get(root, ''), group_index=root,
             thematic=bool(thematic_ids and id(candidate) in thematic_ids),
         ))
     return context
@@ -274,15 +271,12 @@ def remember_download(context: StockRescueContext, candidate: ImageCandidate, do
             entry.downloaded = downloaded
 
 
-def mark_soft_rejection(context: StockRescueContext, candidate: ImageCandidate, reason: str, *, group: bool = False) -> None:
-    if reason not in SOFT_REASONS:
-        return
-    matching_groups = {entry.group_index for entry in context.entries if entry.candidate is candidate}
-    if id(candidate) in context.candidate_groups:
-        matching_groups.add(context.candidate_groups[id(candidate)])
-    for entry in context.entries:
-        if entry.candidate is candidate or (group and entry.group_index in matching_groups):
-            entry.soft_reasons = tuple(dict.fromkeys((*entry.soft_reasons, reason)))
+def history_content_reason(context: StockRescueContext, downloaded: DownloadedImage) -> str:
+    '''Check both the cooldown and known attachments before any new upload.'''
+    for history in (context.recent, context.published):
+        if history and (reason := history.content_reason(downloaded.content_sha256, downloaded.perceptual_hash)):
+            return reason
+    return ''
 
 
 def hard_fail_transport(context: StockRescueContext, candidate: ImageCandidate, reason: str) -> None:
@@ -328,14 +322,8 @@ def reject_rescue_candidate(result: ImageSearchResult, candidate: ImageCandidate
 
 
 def _tier(entry: StockRescueCandidate) -> int:
-    reasons = set(entry.soft_reasons)
-    if not reasons:
-        return 0
-    if reasons & {"local_history_sha_reuse", "local_history_dhash_reuse"}:
-        return 4
-    recent = bool(reasons & {"local_history_identity_reuse", "wordpress_history_reuse"})
-    below = "score_below_threshold" in reasons
-    return 3 if recent and below else 2 if recent else 1
+    '''Only fresh unattempted and fresh below-threshold deliveries qualify.'''
+    return int('score_below_threshold' in entry.soft_reasons)
 
 
 def _download_safety_reason(downloaded: DownloadedImage) -> str:
@@ -357,7 +345,7 @@ def emergency_summary(context: StockRescueContext | None) -> dict[str, bool | in
         "emergency_candidates_available": context.candidates_available if context else 0,
         "emergency_download_attempts": context.download_attempts if context else 0,
         "emergency_attempts": context.candidate_attempts if context else 0,
-        'emergency_cached_finishes': context.cached_finishes if context else 0,
+        'emergency_cached_finishes': 0,  # Retained for the existing log schema.
         "emergency_selected": bool(context and context.selected_provider),
         "emergency_selected_provider": context.selected_provider if context else "",
         "emergency_original_rejection_reason": context.original_rejection_reason if context else "",
@@ -423,17 +411,9 @@ def rescue_images(
     context.candidates_available = max(context.candidates_available, len(_ranked_pool(context)))
     image_downloader = downloader or context.downloader or ImageDownloader()
     selected, selected_download = None, None
-    while True:
+    while context.candidate_attempts < limit:
         pending = _ranked_pool(context)
-        cached_finish = context.candidate_attempts >= limit
-        if cached_finish:
-            # Finish only attempts already charged and deferred before conversion.
-            # No new stock download or unattempted transport is eligible here.
-            pending = [
-                entry for entry in pending if entry.downloaded is not None
-                and transport_key(entry.candidate) in context.deferred_transports
-            ]
-        if not pending or limit <= 0:
+        if not pending:
             break
         entry = pending[0]
         candidate = entry.candidate
@@ -448,7 +428,7 @@ def rescue_images(
         if reason:
             hard_fail_transport(context, candidate, reason)
             continue
-        if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE or cached_finish:
+        if IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE:
             match = rescue_relevance_match(candidate, context.article_context) or 'relevance_no_subject_match'
             if match not in ('direct', 'thematic'):
                 if match == 'relevance_no_description':
@@ -461,11 +441,7 @@ def rescue_images(
                 continue
             candidate.metadata['stock_relevance'] = match
         context.processed_transports.add(key)
-        context.deferred_transports.discard(key)
-        if cached_finish:
-            context.cached_finishes += 1
-        else:
-            context.candidate_attempts += 1
+        context.candidate_attempts += 1
         original_reason = ",".join(entry.soft_reasons) or "strict_unattempted"
         candidate.metadata.update(
             emergency_stock_rescue=True, emergency_original_rejection_reason=original_reason,
@@ -497,39 +473,20 @@ def rescue_images(
         if reason:
             hard_fail_transport(context, candidate, reason)
             continue
-        recent_content = downloaded_recent_local_usage(downloaded, context.local_usage)
-        if recent_content and not set(entry.soft_reasons) & {"local_history_sha_reuse", "local_history_dhash_reuse"}:
-            reason = (
-                "local_history_sha_reuse"
-                if recent_content.get("content_sha256") == downloaded.content_sha256
-                else "local_history_dhash_reuse"
+        if reason := history_content_reason(context, downloaded):
+            hard_fail_group(context, candidate, reason)
+            logger.info(
+                '[IMG-RESCUE] excluded article=%s provider=%s asset_key=%s reason=%s',
+                context.article_correlation_id, candidate.provider, candidate.asset_key, reason,
             )
-            mark_soft_rejection(context, candidate, reason, group=True)
-            original_reason = ",".join(entry.soft_reasons)
-            candidate.metadata.update(
-                emergency_rescue_tier=4, original_rejection=original_reason,
-                emergency_original_rejection_reason=original_reason,
-            )
-            context.processed_transports.discard(key)
-            reranked = _ranked_pool(context)
-            if reranked and reranked[0] is not entry:
-                context.deferred_transports.add(key)
-                logger.info(
-                    "[IMG-RESCUE] deferred article=%s provider=%s asset_key=%s reason=%s tier=4",
-                    context.article_correlation_id, candidate.provider, candidate.asset_key, reason,
-                )
-                # Prefer a fresh image while another download is affordable.
-                continue
-            # No candidate outranks this newly demoted item. Complete conversion
-            # in this attempt, including when it is the sole item at limit=1.
-            context.processed_transports.add(key)
+            continue
         if post_download_validator is not None:
             try:
                 accepted, reason = validation_outcome(post_download_validator(candidate, downloaded))
             except Exception:
                 accepted, reason = False, 'validation_failed'
             if not accepted:
-                if reason == VISION_CONTEXT_MISMATCH:
+                if reason in {VISION_CONTEXT_MISMATCH, 'duplicate_content'}:
                     hard_fail_group(context, candidate, reason)
                 else:
                     hard_fail_transport(context, candidate, reason)

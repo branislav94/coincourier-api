@@ -1,5 +1,35 @@
 # Image-provider live compatibility
 
+## Provider recovery and verification (2026-12-21)
+
+The December 20 DEV audit recorded HTML 403 from Openverse and repeated
+Wikimedia `invalid_response` failures. Those logs did not contain the rejected
+Wikimedia payload shape. The following changes have offline fixture coverage.
+Live recovery still requires evidence from the DEV network.
+
+- Openverse OAuth and image search use the product identification described
+  below. Searches respect the configured result limit and a ceiling of 20
+  anonymous or 50 authenticated results. An HTML 403 starts a 120-second
+  cooldown on the runtime worker. During cooldown, `edge_cooldown=true`
+  indicates that the worker skipped a request. It records a provider failure
+  and keeps generation blocked. The next search after expiry can try again.
+  A persistent 403 requires infrastructure review.
+- Wikimedia requests [search totals](https://www.mediawiki.org/wiki/API:Search)
+  and [structured errors](https://www.mediawiki.org/wiki/API:Errors_and_warnings).
+  A complete empty generator or confirmed zero hits permits the next query.
+  A deleted file is individually excluded. Unexpected warnings, positive hit
+  counts without pages, malformed records and incomplete empty batches keep
+  generation blocked. Check `payload_rejected` for a sanitized category and
+  the terminal provider status to distinguish a recovered retry from failure.
+- The shared stock client honors numeric and HTTP-date Retry-After values.
+  A delay over 30 seconds stops that attempt as unavailable so the client
+  cannot retry early or wait indefinitely. No error response is cached.
+
+For the next authorized DEV audit, verify the actual search responses from
+both providers. A publication from Pixabay or Pexels cannot establish either
+provider's recovery. Keep licenses, relevance and paid generation safeguards
+enabled.
+
 ## Openverse blocked-egress handling (2026-10-28)
 
 The operator's DEV evidence at `77f4df90fd78ab1d4fd1371e94e3d234563e448f`
@@ -98,8 +128,9 @@ python -B openverse_probe.py --path direct --mode all --identify
 ```
 
 That variant sends `User-Agent: CoinCourierGetNewsAPI/1.0 (+https://github.com/branislav94/coincourier-api)`
-and `Accept: application/json`; it never impersonates a browser or changes
-runtime provider headers. Run the baseline and this single variant on the SAME
+and `Accept: application/json`. The runtime now uses this identification by
+default. The diagnostic baseline omits it unless `--identify` is supplied.
+Run the baseline and this single variant on the SAME
 DEV egress. If a pre-issued token is available through existing secret handling,
 the Bearer operation uses it only for the intended API request. Never print it.
 After an approved endpoint/proxy is provisioned, use `--path configured` for its
@@ -107,9 +138,8 @@ explicit diagnostic, without automatic failover or rotation.
 
 Neither the identified request nor Bearer-from-blocked-DEV-egress was testable
 from this checkout: there is no DEV execution path or pre-issued DEV token here.
-Offline tests verify headers, routing isolation and sanitized results, not live
-reachability. No claim of an Openverse fix is made, and no runtime identification
-change is included. If the same DEV egress still returns Cloudflare HTML 403,
+Offline tests verify headers, routing isolation and sanitized results. Live
+reachability remains unverified. If the same DEV egress still returns Cloudflare HTML 403,
 application code cannot remove that block; the approved allowlisting/proxy/NAT/
 relay or explicitly approved API route described above is still required.
 

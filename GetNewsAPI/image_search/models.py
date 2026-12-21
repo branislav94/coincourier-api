@@ -2,7 +2,10 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .reuse import UsageIndex
 
 
 @dataclass
@@ -113,8 +116,6 @@ class StockRescueContext:
     article_correlation_id: str = ""
     failed_transports: dict[tuple[str, str], str] = field(default_factory=dict)
     processed_transports: set[tuple[str, str]] = field(default_factory=set)
-    deferred_transports: set[tuple[str, str]] = field(default_factory=set)
-    cached_finishes: int = 0
     candidate_attempts: int = 0
     download_attempts: int = 0
     attempted: bool = False
@@ -122,7 +123,9 @@ class StockRescueContext:
     selected_provider: str = ""
     original_rejection_reason: str = ""
     candidates_available: int = 0
-    local_usage: list[dict[str, Any]] = field(default_factory=list)
+    # Only current usage blocks shared media. Any known delivery blocks a fresh upload.
+    recent: UsageIndex | None = field(default=None, repr=False)
+    published: UsageIndex | None = field(default=None, repr=False)
     candidate_groups: dict[int, int] = field(default_factory=dict)
     strict_attempted_transports: set[tuple[str, str]] = field(default_factory=set)
     article_context: dict[str, str] = field(default_factory=dict)

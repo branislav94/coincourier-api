@@ -101,10 +101,12 @@ budget, and a selected alternate retains its own source, license and attribution
 Provider failures and untried candidates remaining after the global
 download-attempt budget prevent confirmed exhaustion and continue to block
 normal generation. After strict stock fails, the separate emergency phase uses
-only observed hard-safe candidates within its own budget: fresh deliveries
-meeting their thresholds but not attempted by strict search are Tier 0, ahead of score/reuse tiers
-1–4. Exact strict attempts are tracked explicitly; failed URLs remain excluded.
-After rescue, check the configured WordPress library for reusable stock.
+only fresh candidates that pass the same safety checks. Tier 0 covers
+unattempted deliveries meeting their thresholds. Tier 1 covers qualifying
+below-threshold stock. Recent identities and duplicate content stay blocked
+in both tiers. With library reuse enabled and a positive rescue budget,
+check that the publisher reads history before fresh selection. After rescue,
+an eligible older attachment must keep its original WordPress ID and credit.
 Automatic V2 generation requires confirmed exhaustion of all three stages.
 A provider failure blocks generation. If no required image is available,
 the publisher stops before creating the post.

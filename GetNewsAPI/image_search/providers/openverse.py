@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -25,6 +27,17 @@ from ..provider import ImageSearchProvider, ProviderUnavailable
 
 logger = logging.getLogger(__name__)
 OPENVERSE_SEARCH_URL = "https://api.openverse.org/v1/images/"
+IDENTIFICATION_HEADERS = {
+    'User-Agent': 'CoinCourierGetNewsAPI/1.0 (+https://github.com/branislav94/coincourier-api)',
+    'Accept': 'application/json',
+}
+
+
+@dataclass
+class OpenverseCooldown:
+    '''Suppress repeated requests on a denied route within the same pipeline process.'''
+
+    blocked_until: float = 0.0
 
 
 def _validated_endpoint(value: str, *, proxy: bool = False) -> str:
@@ -117,6 +130,8 @@ class OpenverseProvider(ImageSearchProvider):
         https_proxy: str = OPENVERSE_HTTPS_PROXY,
         access_token: str | None = OPENVERSE_ACCESS_TOKEN,
         enabled: bool = OPENVERSE_ENABLED,
+        identify: bool = True,
+        cooldown: OpenverseCooldown | None = None,
         per_page: int = min(OPENVERSE_PER_PAGE, IMAGE_SEARCH_RESULTS_PER_QUERY),
         threshold: float = OPENVERSE_MIN_SCORE,
     ) -> None:
@@ -124,7 +139,10 @@ class OpenverseProvider(ImageSearchProvider):
         self.client_id = client_id
         self.client_secret = client_secret
         self.enabled = enabled
-        self.per_page = per_page
+        access_limit = 50 if access_token or client_id else 20
+        self.per_page = max(1, min(per_page, IMAGE_SEARCH_RESULTS_PER_QUERY, access_limit))
+        self._identification = dict(IDENTIFICATION_HEADERS) if identify else {}
+        self._cooldown = cooldown or OpenverseCooldown()
         self.candidate_threshold = threshold
         self._access_token: str | None = None
         self._configured_access_token = access_token
@@ -165,6 +183,7 @@ class OpenverseProvider(ImageSearchProvider):
             payload = self.client.post_json(
                 self.provider_name,
                 self.token_url,
+                headers=self._identification,
                 data={
                     "client_id": self.client_id,
                     "client_secret": self.client_secret,
@@ -178,6 +197,10 @@ class OpenverseProvider(ImageSearchProvider):
                 raise ProviderUnavailable(self.provider_name, "authentication_failed")
             self._access_token = self._valid_token(payload.get("access_token"))
         except ProviderUnavailable as exc:
+            if exc.reason == 'edge_access_denied':
+                # A transport denial does not permanently invalidate the credentials.
+                self._authentication_attempted = False
+                raise
             self._authentication_failure = _authentication_failure(exc)
             raise self._authentication_failure from None
         return {"Authorization": f"Bearer {self._access_token}"}
@@ -192,13 +215,28 @@ class OpenverseProvider(ImageSearchProvider):
         return token
 
     def search(self, query: str) -> list[ImageCandidate]:
+        '''Identify the client and keep an edge denial visible as a provider failure.'''
         if not self.enabled:
             return []
+        if time.monotonic() < self._cooldown.blocked_until:
+            logger.warning('[IMG-V2] provider=openverse edge_cooldown=true')
+            raise ProviderUnavailable(self.provider_name, 'edge_access_denied')
+        try:
+            return self._search(query)
+        except ProviderUnavailable as exc:
+            if exc.reason == 'edge_access_denied':
+                self._cooldown.blocked_until = time.monotonic() + 120
+                logger.warning('[IMG-V2] provider=openverse edge_cooldown_seconds=120 phase=%s',
+                               'search' if self._authentication_attempted else 'oauth')
+            raise
+
+    def _search(self, query: str) -> list[ImageCandidate]:
+        '''Fetch one bounded result set without changing the injected session.'''
         data = self.client.get_json(
             self.provider_name,
             query,
             self.search_url,
-            headers=self._headers(),
+            headers={**self._identification, **self._headers()},
             params={
                 "q": query,
                 "page_size": self.per_page,

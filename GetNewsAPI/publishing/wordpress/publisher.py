@@ -66,7 +66,7 @@ from image_search.models import ImageSearchResult, RescueValidationResult
 from image_search.photo_description import normalize_photo_description
 from image_search.preparation import cover_bytes_to_1536x1024 as _cover_bytes_to_1536x1024
 from .attribution import build_public_attribution
-from .stock_library import reuse_published_stock
+from .stock_library import load_stock_history, reuse_published_stock
 from image_search.license_policy import normalize_license_name
 from image_search.reuse import record_image_usage
 from image_search.subject_policy import article_correlation_id
@@ -563,6 +563,7 @@ def _illustration_subject(title: str, tags: set[str]) -> str:
         'research': 'neural network diagram with a hidden circuit path under a magnifying glass',
         'wallet': 'hardware wallet beside a protective shield and an encrypted data file',
         'security': 'digital wallet and a padlock guarding a trail of network transactions',
+        'tokenized_equity': 'digital tokens linked to share certificates on a financial ledger',
         'technical': 'cryptographic keys and a digital signature over a blockchain network diagram',
         'corporate': 'share certificates and filing folders on an institutional finance desk',
     }
@@ -1367,8 +1368,10 @@ def _stock_image_content_v2(
     candidate_validator: Any = None,
 ) -> tuple[tuple[bytes, str, dict[str, Any]] | None, bool]:
     prepared_images: dict[int, tuple[bytes, dict[str, Any]]] = {}
+    history = context.get('history') if context else None
 
-    def prepare_hero(candidate: Any, downloaded: Any) -> Any:
+    def prepare_hero(candidate: Any, downloaded: Any) -> bool | RescueValidationResult:
+        '''Check the final crop before any Vision request or WordPress upload.'''
         converted = _cover_bytes_to_1536x1024(
             downloaded.content,
             min_width=IMAGE_MIN_WIDTH,
@@ -1376,12 +1379,17 @@ def _stock_image_content_v2(
         )
         if not converted:
             return False
+        if history is not None and hashlib.sha256(converted[0]).hexdigest() in history.known.sha:
+            return RescueValidationResult(False, 'duplicate_content')
         prepared_images[id(candidate)] = converted
         if candidate_validator is not None:
             return candidate_validator(candidate, downloaded, converted)
         return True
 
-    result = search_images(article, post_download_validator=prepare_hero)
+    if history is not None:
+        result = search_images(article, post_download_validator=prepare_hero, published=history.known)
+    else:
+        result = search_images(article, post_download_validator=prepare_hero)
     if context is not None:
         context.update(result=result, prepare_hero=prepare_hero)
     candidate = result.candidate
@@ -1635,6 +1643,15 @@ def _upload_v2_stock_route(
     if STOCK_IMAGE_VISION_MODE in {'shadow', 'enforce'} and STOCK_IMAGE_VISION_SCOPE == 'stock':
         vision_rule = build_stock_vision_rule(article)
 
+    if (IMAGE_STOCK_LIBRARY_REUSE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED
+            and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0):
+        history = load_stock_history(WordPressPublisher._same_wordpress_origin, article_correlation_id(article))
+        if history is None:
+            # An unreadable history cannot establish freshness or library exhaustion.
+            summary.update(stock_library_status='unavailable', generation_blocked_reason='stock_library_unavailable')
+            return finish((None, image_meta))
+        context['history'] = history
+
     selected, exhausted = _search_stock_image_content(
         article, context=context, candidate_validator=persist_candidate,
     )
@@ -1671,7 +1688,7 @@ def _upload_v2_stock_route(
         summary['stock_library_status'] = 'disabled'
     elif IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0:
         library = reuse_published_stock(
-            article, strict_result, same_origin=WordPressPublisher._same_wordpress_origin,
+            article, strict_result, history=context['history'],
             reject_crop=reject_stock_crop if vision_rule else None,
         )
         summary['stock_library_status'] = library.status

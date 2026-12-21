@@ -22,15 +22,11 @@ from config import (
 )
 from image_search.cache import CachedHttpClient
 from image_search.provider import ProviderUnavailable
-from image_search.providers.openverse import OpenverseProvider
+from image_search.providers.openverse import IDENTIFICATION_HEADERS as IDENTIFICATION_HEADERS, OpenverseProvider
 
 
 OFFICIAL_API_BASE_URL = "https://api.openverse.org/v1/"
 OFFICIAL_TOKEN_URL = "https://api.openverse.org/v1/auth_tokens/token/"
-IDENTIFICATION_HEADERS = {
-    "User-Agent": "CoinCourierGetNewsAPI/1.0 (+https://github.com/branislav94/coincourier-api)",
-    "Accept": "application/json",
-}
 
 
 class _SafeArgumentParser(argparse.ArgumentParser):
@@ -41,16 +37,11 @@ class _SafeArgumentParser(argparse.ArgumentParser):
 
 
 class _DiagnosticSession:
-    def __init__(self, session: Any, *, identify: bool = False) -> None:
+    def __init__(self, session: Any) -> None:
         self.session = session
-        self.identification_headers = dict(IDENTIFICATION_HEADERS) if identify else {}
         self.last: dict[str, Any] = {}
 
     def request(self, *args: Any, **kwargs: Any) -> Any:
-        if self.identification_headers:
-            # One truthful, opt-in API-client variant. Copy per request so the
-            # shared session and any Bearer header remain otherwise unchanged.
-            kwargs["headers"] = {**(kwargs.get("headers") or {}), **self.identification_headers}
         response = self.session.request(*args, **kwargs)
         self.last = {
             "http_status": int(response.status_code),
@@ -64,7 +55,7 @@ def run_probes(
 ) -> list[dict[str, Any]]:
     """Return allowlisted diagnostics only; injected sessions support offline tests."""
     http_session = session if session is not None else requests.Session()
-    transport = _DiagnosticSession(http_session, identify=identify)
+    transport = _DiagnosticSession(http_session)
     records: list[dict[str, Any]] = []
     paths = ("direct", "configured") if path == "both" else (path,)
     operations = ("oauth", "anonymous", "bearer") if mode == "all" else (mode,)
@@ -86,7 +77,7 @@ def run_probes(
                     # persistence, automatic egress failover or repeated probing.
                     client = CachedHttpClient(session=transport, cache_hours=0, max_retries=0)
                     provider = OpenverseProvider(
-                        client=client, enabled=True, per_page=1,
+                        client=client, enabled=True, per_page=1, identify=identify,
                         client_id=OPENVERSE_CLIENT_ID if operation == "oauth" else None,
                         client_secret=OPENVERSE_CLIENT_SECRET if operation == "oauth" else None,
                         access_token=OPENVERSE_ACCESS_TOKEN if operation == "bearer" else None,

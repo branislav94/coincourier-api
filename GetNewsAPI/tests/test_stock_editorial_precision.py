@@ -1,0 +1,141 @@
+'''Replay the three DEV image mismatches observed on December 20.'''
+
+from __future__ import annotations
+
+import unittest
+
+from image_search.models import ImageCandidate, ImageSearchResult
+from image_search.photo_description import photo_subject_from_tags
+from image_search.rescue_relevance import rescue_relevance_match
+from image_search.topic_relevance import primary_story_assets
+from publishing.wordpress.stock_library import _ranked
+
+from . import test_rescue_relevance_publishing as fixtures
+from .test_stock_library import _history, _row
+from .test_stock_subject_selection import pexels_photo, pixabay_hit
+
+
+# Provider IDs, public alt text, source slugs and article subjects are from DEV.
+# Pixabay tag lists are reconstructed from those slugs. Replacements are synthetic.
+_CASES = (
+    (
+        7881, 'Tornado Cash ETH Pools Record 22,898 ETH Outflow After Drake Webinar',
+        'Ethereum Foundation researchers issued a security warning regarding the BN254 curve.',
+        'pixabay', 6293700, 'ethereum, bitcoin, cryptocurrency', 'Ethereum coin on a desk',
+    ),
+    (
+        7890, 'Ether Reaches Highest Price Since Early December',
+        'Ether climbed more than 10 percent, moving above $1,570.',
+        'pexels', 6478886, 'Close-up of cryptocurrency market data with Ethereum and Bitcoin prices on screen.',
+        'A hand holding an Ethereum coin in front of a trading chart',
+    ),
+    (
+        7905, 'Solana Reports $1.8 Billion Tokenized Equity Volume in November Week',
+        'Solana recorded $1.8 billion in tokenized-equity spot volume during one week.',
+        'pixabay', 3537389, 'blockchain, globe, network', 'Solana logo on a computer screen',
+    ),
+)
+
+
+class StockEditorialPrecisionTests(unittest.TestCase):
+    '''Check publication and library behavior for misleading or weak crypto stock.'''
+
+    def test_bad_image_never_reaches_upload_on_strict_or_emergency_route(self) -> None:
+        '''Reject high-scoring incorrect depictions before downloading them.'''
+        fixture = fixtures.EmergencyRescueRelevancePublicationTests()
+        for post, title, lead, provider, asset, wrong, good in _CASES:
+            article = fixtures.identity_review_article(post, title, lead)
+            replacement = pexels_photo(99200, good)
+            for strict in (True, False):
+                with self.subTest(post=post, strict=strict):
+                    result = fixture.publish_fixture(
+                        article,
+                        hits=(pixabay_hit(asset, wrong),) if provider == 'pixabay' else (),
+                        photos=(pexels_photo(asset, wrong), replacement) if provider == 'pexels' else (replacement,),
+                        scores={f'{provider}:{asset}': 0.99 if strict else 0.60,
+                                'pexels:99200': 0.84 if strict else 0.44},
+                        generated=True,
+                    )
+                    self.assertEqual(result.downloads, [('pexels:99200', replacement['src']['large2x'])])
+                    self.assertEqual(result.metadata['strict_stock_selected'], strict)
+                    self.assertEqual(result.metadata['emergency_selected'], not strict)
+                    self.assertEqual(result.media_details['alt_text'], good)
+                    self.assertIn(replacement['url'], result.media_details['caption'])
+                    result.generation.assert_not_called()
+
+    def test_library_regrades_original_tags_even_when_alt_appears_safe(self) -> None:
+        '''An earlier direct grade or a shortened public caption cannot override other evidence.'''
+        for post, title, lead, provider, asset, wrong, good in _CASES:
+            with self.subTest(post=post):
+                alt = photo_subject_from_tags(wrong) if provider == 'pixabay' else wrong
+                rejected = _row(asset, alt, provider=provider, subject_text=wrong, stock_relevance='direct')
+                ranked = _ranked(
+                    _history(rejected, _row(99201, good)), fixtures.identity_review_article(post, title, lead),
+                    ImageSearchResult(),
+                )
+                self.assertEqual([item.media_id for item in ranked], [99201])
+
+    def test_single_asset_coverage_and_comparisons(self) -> None:
+        '''Reject coequal competing subjects while retaining comparisons, aliases and concrete focus.'''
+        for title, subject, expected in (
+            ('Ethereum holdings', 'Ethereum coin and Bitcoin coin', 'relevance_no_subject_match'),
+            ('Ethereum holdings', 'ETH, BTC, cryptocurrency', 'relevance_no_subject_match'),
+            ('Bitcoin custody', 'Gold Bitcoin and Ethereum coins', 'relevance_no_subject_match'),
+            ('Ethereum holdings', 'ethereum, eth, cryptocurrency', 'direct'),
+            ('Ethereum holdings', 'Ethereum coin, bitcoin, cryptocurrency', 'direct'),
+            ('Ethereum vs Bitcoin', 'Ethereum and Bitcoin coins', 'direct'),
+            ('Ethereum holdings', 'Ethereum coin. Photo by Bitcoin', 'direct'),
+        ):
+            with self.subTest(title=title, subject=subject):
+                candidate = ImageCandidate('pixabay', subject_text=subject)
+                self.assertEqual(rescue_relevance_match(candidate, {'title': title}), expected)
+
+    def test_sparse_pixabay_subject_cannot_hide_a_conflicting_photo_slug(self) -> None:
+        '''A stored label alone must not resurrect mixed stock or gain evidence from a URL.'''
+        article = {'title': 'Tornado Cash ETH Pools Record Outflow'}
+        for label, slug, expected in (
+            ('ethereum', 'ethereum-bitcoin-cryptocurrency', 'relevance_no_subject_match'),
+            ('ethereum', 'ethereum-crypto', 'direct'),
+            ('globe', 'ethereum-crypto', 'relevance_no_subject_match'),
+        ):
+            with self.subTest(label=label, slug=slug):
+                candidate = ImageCandidate(
+                    'pixabay', subject_text=label, photo_description=label,
+                    source_page_url=f'https://pixabay.com/photos/{slug}-6293700/',
+                )
+                self.assertEqual(rescue_relevance_match(candidate, article), expected)
+
+    def test_stock_price_quotes_are_unverified_even_for_the_right_asset(self) -> None:
+        '''Treat a screen explicitly showing quotes differently from an illustrative chart.'''
+        article = {'title': 'Ethereum price rises above $1,570'}
+        for unsafe in (
+            'Ethereum prices on a monitor',
+            'Smartphone displaying the current ETH price',
+            'A laptop displaying Ethereum market data',
+            'Ethereum chart with price $1,077.24',
+            'Ethereum coin showing price $1,077.24',
+            'Ethereum trading screen showing 1077.24 USD',
+        ):
+            for subject in ('Ethereum coin', unsafe):
+                with self.subTest(unsafe=unsafe, subject=subject):
+                    candidate = ImageCandidate('pexels', subject_text=subject, photo_description=unsafe)
+                    self.assertEqual(rescue_relevance_match(candidate, article), 'relevance_no_subject_match')
+        for safe in ('ETH/USD price chart', 'Ethereum coin against a chart', 'Ethereum coin'):
+            with self.subTest(safe=safe):
+                candidate = ImageCandidate('pexels', subject_text=safe)
+                self.assertEqual(rescue_relevance_match(candidate, article), 'direct')
+
+    def test_tokenized_equities_need_a_project_or_equities_illustration(self) -> None:
+        '''A blockchain tag alone fails to describe the equity market.'''
+        article = {'title': 'Solana tokenized-equity volume hits a new high'}
+        self.assertEqual(primary_story_assets(article), {'solana'})
+        for subject, expected in (
+            ('Bitcoin coin', 'relevance_no_subject_match'),
+            ('Blockchain network', 'relevance_no_subject_match'),
+            ('Trading chart', 'relevance_no_subject_match'),
+            ('Solana cryptocurrency coin', 'direct'),
+            ('Tokenized stocks illustration', 'thematic'),
+        ):
+            with self.subTest(subject=subject):
+                candidate = ImageCandidate('pexels', subject_text=subject)
+                self.assertEqual(rescue_relevance_match(candidate, article), expected)

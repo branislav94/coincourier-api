@@ -158,7 +158,8 @@ class RescueRelevanceBudgetTests(unittest.TestCase):
                 local_usage=list(local_usage), recent_wp_usage=[],
             )
 
-    def test_unrelated_strict_bytes_cannot_be_rescued_from_cache(self):
+    def test_unrelated_strict_bytes_cannot_be_rescued_from_cache(self) -> None:
+        '''An unrelated file also found in history must be discarded immediately.'''
         unrelated = candidate("pixabay", "cached-bird", score=.90)
         unrelated.subject_text = "curlew, bird, wildlife"
         downloaded = image(b"cached-bird")
@@ -169,7 +170,8 @@ class RescueRelevanceBudgetTests(unittest.TestCase):
                 {"content_sha256": downloaded.content_sha256},
             ])
             self.assertIsNone(strict.candidate)
-            self.assertIs(strict.rescue_context.entries[0].downloaded, downloaded)
+            self.assertIsNone(strict.rescue_context.entries[0].downloaded)
+            self.assertEqual(strict.rescue_context.entries[0].hard_reason, 'local_history_sha_reuse')
             result = rescue_images(strict, post_download_validator=validator, limit=1)
         self.assertIsNone(result.candidate)
         self.assertIsNone(strict.rescue_context.entries[0].downloaded)
@@ -195,23 +197,25 @@ class RescueRelevanceBudgetTests(unittest.TestCase):
         self.assertEqual(loader.calls, [(best.provider, best.usable_url)])
         self.assertEqual(result.emergency_summary["emergency_attempts"], 1)
 
-    def test_deferred_relevant_image_reuses_bytes_after_irrelevant_candidate_is_skipped(self):
-        deferred = candidate("pixabay", "deferred", score=.77)
-        deferred.subject_text = "Bitcoin coin"
-        unrelated = candidate("pixabay", "other", score=.76)
-        unrelated.subject_text = "birds at sunrise"
-        downloaded = image(b"previously-used")
-        loader = StaticDownloader({deferred.usable_url: downloaded})
+    def test_irrelevant_alternative_never_reinstates_a_relevant_duplicate(self) -> None:
+        '''Both the recent photo and the unrelated alternative stay excluded from publication.'''
+        recent = candidate('pixabay', 'recent', score=.77)
+        recent.subject_text = 'Bitcoin coin'
+        unrelated = candidate('pixabay', 'other', score=.76)
+        unrelated.subject_text = 'birds at sunrise'
+        downloaded = image(b'previously-used')
+        loader = StaticDownloader({recent.usable_url: downloaded})
         validator = Mock(return_value=True)
-        with patch("image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE", True):
-            strict = self.strict_search([deferred, unrelated], loader, local_usage=[
-                {"content_sha256": downloaded.content_sha256},
+        with patch('image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True):
+            strict = self.strict_search([recent, unrelated], loader, local_usage=[
+                {'content_sha256': downloaded.content_sha256},
             ])
-            with self.assertLogs("image_search.emergency", level="INFO") as logs:
+            with self.assertLogs('image_search.emergency', level='INFO') as logs:
                 result = rescue_images(strict, post_download_validator=validator, limit=2)
-        self.assertIs(result.candidate, deferred)
-        self.assertIn("[IMG-RESCUE] deferred", "\n".join(logs.output))
-        self.assertIn("asset_id=other reason=relevance_no_subject_match", "\n".join(logs.output))
-        self.assertEqual(loader.calls, [(deferred.provider, deferred.usable_url)])
-        self.assertEqual(result.emergency_summary["emergency_attempts"], 2)
-        validator.assert_called_once_with(deferred, downloaded)
+        self.assertIsNone(result.candidate)
+        self.assertEqual(strict.rescue_context.entries[0].hard_reason, 'local_history_sha_reuse')
+        self.assertIn('asset_id=other reason=relevance_no_subject_match', '\n'.join(logs.output))
+        self.assertEqual(loader.calls, [(recent.provider, recent.usable_url)])
+        self.assertEqual(result.emergency_summary['emergency_attempts'], 1)
+        self.assertEqual(result.emergency_summary['emergency_cached_finishes'], 0)
+        validator.assert_not_called()

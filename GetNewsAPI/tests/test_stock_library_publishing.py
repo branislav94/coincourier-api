@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import unittest
+from datetime import datetime, timezone
 from functools import partial
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -16,11 +18,13 @@ from PIL import Image, ImageDraw
 from image_search import emergency, selection, vision
 from image_search.downloader import inspect_image_bytes
 from image_search.providers.pexels import PexelsProvider
+from image_search.providers.pixabay import PixabayProvider
 from publishing.wordpress import publisher, stock_library
 from repositories.publication import PublicationRepository
 
 from .test_featured_image_rescue import ARTICLE, FixtureProvider, stock
 from .test_stock_image_vision import API_KEY, FixtureDownloads, google_response
+from .test_stock_library import _row
 
 
 _SITE = 'https://wp.example.org'
@@ -48,6 +52,7 @@ def _published_photo(media_id: int, asset: str, color: str) -> tuple[dict[str, A
     )
     return {
         'wp_post_id': media_id + 100, 'wp_post_url': f'{_SITE}/articles/{media_id}/',
+        'stock_used_at': '2020-01-01',
         'wp_media_id': media_id, 'wp_media_metadata_json': json.dumps(metadata),
     }, crop
 
@@ -117,6 +122,119 @@ class StockLibraryPublishingTests(unittest.TestCase):
         self.details.assert_not_called()
         self.wp_post.assert_not_called()
 
+    def _try_recent_pixabay(self, threshold: float) -> None:
+        '''A retained publication must prevent a fresh upload even with empty local state.'''
+        item = stock('pixabay', '2007769', 0.92, variant='-new')
+        item.provider_threshold = threshold
+        item.subject_text, item.photo_description = 'bitcoin, cryptocurrency', 'bitcoin'
+        self.provider = FixtureProvider('pixabay', [item])
+        recent = _row(2007769, 'bitcoin', provider='pixabay', subject_text=item.subject_text)
+        recent.update(wp_media_id=7910, wp_post_url=f'{_SITE}/last/', stock_used_at=datetime.now(timezone.utc))
+        self.history.return_value.insert(0, recent)
+        downloads = FixtureDownloads([(item, 'orange')])
+        with self.assertLogs('image_search.selection', level='INFO') as records:
+            media_id, metadata = self._select(downloads)
+        self.assertTrue(any('pixabay' in line for line in records.output))
+        self.assertEqual(downloads.calls, [])
+        self.assertEqual(metadata['emergency_download_attempts'], 0)
+        self.assertEqual(media_id, 701)
+        self._assert_reuse(metadata, 701, 'direct')
+
+    def test_recent_pixabay_cannot_be_uploaded_in_strict(self) -> None:
+        '''A high score cannot authorize a sixth copy of the same Bitcoin asset.'''
+        self._try_recent_pixabay(0.0)
+
+    def test_recent_pixabay_cannot_be_uploaded_in_rescue(self) -> None:
+        '''The below-threshold path must use the same durable cooldown.'''
+        self._try_recent_pixabay(1.5)
+
+    def test_expired_pixabay_reuses_original_id_then_restarts_cooldown(self) -> None:
+        '''Rediscover an older asset, reuse it once, then rotate without a new upload.'''
+        photo = PixabayProvider(enabled=False).normalize_candidate({
+            'id': 2007769, 'user': 'Fixture Creator', 'tags': 'bitcoin, cryptocurrency',
+            'pageURL': 'https://pixabay.com/photos/bitcoin-2007769/',
+            'largeImageURL': 'https://cdn.pixabay.com/photo/2017/01/01/00/00/bitcoin-2007769.jpg',
+            'imageWidth': 2400, 'imageHeight': 1600,
+        }, 'Bitcoin', 0)
+        assert photo is not None
+        photo.provider_threshold = 0.0
+        self.provider = FixtureProvider('pixabay', [photo])
+        downloads = FixtureDownloads([(photo, 'orange')])
+        crop = self.direct_crop
+        _, _, original = publisher._candidate_stock_content(
+            photo, inspect_image_bytes(crop), (crop, {'width': 1536, 'height': 1024}),
+        )
+        other = self.history.return_value[1]
+        original_row = {
+            'wp_media_id': 7883, 'wp_post_url': f'{_SITE}/old/', 'stock_used_at': '2020-01-01',
+            'wp_media_metadata_json': json.dumps(original),
+        }
+        self.history.return_value = [original_row, other]
+        self.load.side_effect = [crop, self.thematic_crop]
+        with self.assertLogs('image_search.selection', level='INFO') as logs:
+            media_id, metadata = self._select(downloads)
+        self.assertTrue(any('published_stock_identity_reuse' in line for line in logs.output))
+        self.assertEqual(media_id, 7883)
+        self.assertTrue(metadata['stock_library_reused'])
+        self.assertEqual(metadata['stock_library_status'], 'selected')
+        self.assertEqual(metadata['asset_key'], 'pixabay:2007769')
+        self.assertEqual(metadata['credit_text'], photo.attribution_text)
+        self.assertEqual(metadata['prepared_sha256'], original['prepared_sha256'])
+
+        # Simulate another worker reading the published reference with an empty local cache.
+        self.history.return_value.insert(0, {
+            **original_row, 'wp_post_url': f'{_SITE}/new/', 'stock_used_at': datetime.now(timezone.utc),
+            'wp_media_metadata_json': json.dumps(metadata),
+        })
+        self.provider = FixtureProvider('pixabay', [photo])
+        second_id, second = self._select(downloads)
+        self.assertEqual(second_id, 702)
+        self.assertEqual(second['asset_key'], 'pexels:702')
+        self.assertTrue(second['stock_library_reused'])
+        self.assertEqual([call.args[0] for call in self.load.call_args_list], [7883, 702])
+        self.assertEqual(downloads.calls, [])
+        self.generate.assert_not_called()
+        self.upload.assert_not_called()
+        self.details.assert_not_called()
+        self.wp_post.assert_not_called()
+
+    def test_identical_final_crop_is_blocked_before_upload(self) -> None:
+        '''An alternate frame can differ at download yet produce an identical final JPEG.'''
+        item = stock('pexels', '799', 0.95)
+        item.subject_text = item.photo_description = 'Bitcoin coin'
+        item.provider_threshold = 0.0
+        self.provider.items = [item]
+        downloads = FixtureDownloads([(item, 'green')])
+        crop = publisher._cover_bytes_to_1536x1024(
+            downloads.images[item.usable_url], min_width=publisher.IMAGE_MIN_WIDTH, min_height=publisher.IMAGE_MIN_HEIGHT,
+        )
+        assert crop is not None
+        old = _row(798, prepared_sha256=hashlib.sha256(crop[0]).hexdigest())
+        old.update(wp_post_url=f'{_SITE}/last/', stock_used_at=datetime.now(timezone.utc))
+        self.history.return_value.insert(0, old)
+        with self.assertLogs('image_search.selection', level='INFO') as records:
+            media_id, metadata = self._select(downloads)
+        self.assertTrue(any('duplicate_content' in line for line in records.output))
+        self.assertEqual(downloads.calls, [item.usable_url])
+        self.assertEqual(media_id, 701)
+        self._assert_reuse(metadata, 701, 'direct')
+        self.google.assert_called_once()
+
+    def test_history_outage_cannot_bypass_duplicate_checks(self) -> None:
+        '''If durable history is unreadable, defer publication without making external calls.'''
+        self.history.side_effect = RuntimeError('fixture outage')
+        item = stock('pexels', '701', 0.98)
+        item.subject_text = item.photo_description = 'Bitcoin coin'
+        self.provider.items = [item]
+        media_id, metadata = self._select(FixtureDownloads([(item, 'navy')]))
+        self.assertIsNone(media_id)
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_library_unavailable')
+        self.assertFalse(metadata['stock_search_exhausted'])
+        self.assertEqual(self.provider.calls, [])
+        self.generate.assert_not_called()
+        self.upload.assert_not_called()
+        self.google.assert_not_called()
+
     def test_empty_search_shadow_keeps_original_attachment(self) -> None:
         '''Shadow reports the wildlife mismatch while keeping the direct image.'''
         with self.assertLogs('image_search.vision', level='INFO') as logs:
@@ -149,8 +267,8 @@ class StockLibraryPublishingTests(unittest.TestCase):
         self.assertIn('reason=wildlife_bird', decisions[0])
         self.assertIn('decision=abstain', decisions[1])
 
-    def test_fresh_vision_rejection_blocks_same_asset_in_history(self) -> None:
-        '''A different delivery URL cannot erase a fresh wildlife rejection.'''
+    def test_rediscovered_photo_gets_one_vision_check_on_its_shared_attachment(self) -> None:
+        '''A known photo must be checked on its actual crop without downloading another copy.'''
         item = stock('pexels', '701', 0.95, variant='-new')
         item.subject_text = item.photo_description = 'Bitcoin coin'
         item.provider_threshold = 0.0
@@ -158,10 +276,10 @@ class StockLibraryPublishingTests(unittest.TestCase):
         downloads = FixtureDownloads([(item, 'green')])
         with patch.object(publisher, 'STOCK_IMAGE_VISION_MODE', 'enforce'):
             media_id, metadata = self._select(downloads)
-        self.assertEqual(downloads.calls, [item.usable_url])
+        self.assertEqual(downloads.calls, [])
         self.assertEqual(media_id, 702)
         self._assert_reuse(metadata, 702, 'thematic')
-        self.assertEqual([call.args[0] for call in self.load.call_args_list], [702])
+        self.assertEqual([call.args[0] for call in self.load.call_args_list], [701, 702])
         self.assertEqual(self.google.call_count, 2)
 
     def test_all_eligible_attachments_checked_before_generation(self) -> None:

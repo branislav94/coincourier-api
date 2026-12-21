@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import html
 from html.parser import HTMLParser
+import logging
 import math
 import re
 from typing import Any
@@ -20,6 +21,7 @@ from ..provider import ImageSearchProvider, ProviderUnavailable
 
 WIKIMEDIA_SEARCH_URL = "https://commons.wikimedia.org/w/api.php"
 WIKIMEDIA_USER_AGENT = IMAGE_SEARCH_USER_AGENT
+logger = logging.getLogger(__name__)
 EXTMETADATA_FIELDS = (
     "Artist|Credit|Attribution|AttributionRequired|LicenseShortName|LicenseUrl|UsageTerms|"
     "Copyrighted|NonFree|ObjectName|ImageDescription|Restrictions|DeletionReason"
@@ -219,37 +221,104 @@ class WikimediaProvider(ImageSearchProvider):
         self.last_search_rejections: dict[str, int] = {}
 
     @staticmethod
-    def _validate_payload(data: dict[str, Any]) -> bool:
-        if not isinstance(data, dict) or "error" in data or "errors" in data:
-            return False
-        if "query" not in data:
-            # MediaWiki emits no query object for a definitive empty generator.
-            return data.get("batchcomplete") is True and not data.get("warnings") and "continue" not in data
-        query = data.get("query")
-        if not isinstance(query, dict) or not isinstance(query.get("pages"), list):
-            return False
-        for page in query["pages"]:
+    def _api_error(data: dict[str, Any]) -> dict[str, Any] | None:
+        '''Extract a single structured error from the raw or legacy MediaWiki contract.'''
+        errors = data.get('errors')
+        if 'error' in data and 'errors' in data:
+            return None
+        if isinstance(errors, list) and len(errors) == 1 and isinstance(errors[0], dict):
+            return errors[0]
+        error = data.get('error')
+        return error if isinstance(error, dict) else None
+
+    @classmethod
+    def _payload_issue(cls, data: dict[str, Any]) -> str:
+        '''Return a safe diagnostic, never API messages, titles or arbitrary upstream codes.'''
+        if not isinstance(data, dict):
+            return 'invalid_envelope'
+        if 'error' in data or 'errors' in data:
+            code = (cls._api_error(data) or {}).get('code')
+            return code if code in ('maxlag', 'ratelimited', 'badvalue', 'permissiondenied') else 'api_error'
+        warnings = data.get('warnings')
+        if warnings and not (isinstance(warnings, list) and all(
+            isinstance(item, dict) and item.get('code') in ('deprecation', 'deprecation-help')
+            for item in warnings
+        )):
+            return 'unexpected_warning'
+        # An empty generator can omit query entirely or emit only searchinfo.
+        # Never interpret a partial batch, ignored parameter, or malformed page list as exhaustion.
+        complete = data.get('batchcomplete') is True or data.get('batchcomplete') == ''
+        if 'batchcomplete' in data and not complete:
+            return 'incomplete_batch'
+        if 'query-continue' in data:
+            return 'incomplete_batch'
+        if 'continue' in data:
+            # gsroffset advances to a new search page beyond our configured limit.
+            # iicontinue indicates unfinished image metadata in the current batch.
+            cursor = data['continue']
+            if (not isinstance(cursor, dict) or set(cursor) - {'gsroffset', 'continue'}
+                    or not _positive_int(cursor.get('gsroffset'))):
+                return 'incomplete_batch'
+            if 'continue' in cursor and (not isinstance(cursor['continue'], str) or not cursor['continue'].strip()):
+                return 'incomplete_batch'
+        if 'query' not in data:
+            if complete and set(data) <= {'batchcomplete', 'warnings'}:
+                return ''
+            return 'missing_query'
+        query = data['query']
+        if not isinstance(query, dict):
+            return 'invalid_query'
+        pages = query.get('pages', [])
+        if not isinstance(pages, list):
+            return 'invalid_pages'
+        if 'searchinfo' in query:
+            info = query['searchinfo']
+            hits = info.get('totalhits') if isinstance(info, dict) else None
+            if type(hits) is not int or hits < 0 or bool(hits) != bool(pages):
+                return 'invalid_hit_count'
+            if not pages and info.get('approximate_totalhits'):
+                return 'unconfirmed_empty'
+        if not pages:
+            if set(data) - {'query', 'batchcomplete', 'warnings'} or set(query) - {'pages', 'searchinfo'}:
+                return 'incomplete_batch'
+            if 'pages' in query or (complete and 'searchinfo' in query):
+                return ''
+            return 'missing_pages'
+        for page in pages:
             if (
-                not isinstance(page, dict) or not _positive_int(page.get("pageid"))
+                not isinstance(page, dict)
                 or page.get("ns") != 6 or not isinstance(page.get("title"), str)
                 or not page["title"].startswith("File:")
             ):
-                return False
+                return 'invalid_file'
+            # Deleted files can still be in the search index alongside valid files.
+            if page.get('missing') is True and 'pageid' not in page and 'imageinfo' not in page:
+                continue
+            if 'missing' in page or not _positive_int(page.get('pageid')):
+                return 'invalid_page_id'
             if "imageinfo" in page and (
                 not isinstance(page["imageinfo"], list)
                 or any(not isinstance(info, dict) for info in page["imageinfo"])
             ):
-                return False
-        return True
+                return 'invalid_imageinfo'
+        return ''
+
+    @classmethod
+    def _validate_payload(cls, data: dict[str, Any]) -> bool:
+        '''Expose why a response was rejected while keeping the cache free of failures.'''
+        issue = cls._payload_issue(data)
+        if issue:
+            logger.warning('[IMG-V2] provider=wikimedia payload_rejected=%s', issue)
+        return not issue
 
     def _rejected(self, reason: str) -> None:
         self.last_search_rejections[reason] = self.last_search_rejections.get(reason, 0) + 1
 
-    @staticmethod
-    def _payload_retry_delay(data: dict[str, Any]) -> float | None:
+    @classmethod
+    def _payload_retry_delay(cls, data: dict[str, Any]) -> float | None:
         """Retry only MediaWiki's recognized temporary failures, never raw info."""
-        error = data.get("error")
-        if not isinstance(error, dict):
+        error = cls._api_error(data)
+        if error is None:
             return None
         code = error.get("code")
         if code == "ratelimited":
@@ -257,7 +326,8 @@ class WikimediaProvider(ImageSearchProvider):
         if code != "maxlag":
             return None
         try:
-            lag = float(error.get("lag", 5.0))
+            details = error.get('data')
+            lag = float(error.get('lag', details.get('lag', 5.0) if isinstance(details, dict) else 5.0))
         except (TypeError, ValueError, OverflowError):
             return 5.0
         return min(30.0, max(5.0, lag)) if math.isfinite(lag) else 5.0
@@ -269,9 +339,11 @@ class WikimediaProvider(ImageSearchProvider):
             return []
         data = self.client.get_json(
             self.provider_name, query, WIKIMEDIA_SEARCH_URL,
-            headers={"User-Agent": WIKIMEDIA_USER_AGENT},
+            headers={'User-Agent': WIKIMEDIA_USER_AGENT, 'Accept': 'application/json'},
+            classify_edge_denials=True,
             params={
                 "action": "query", "format": "json", "formatversion": 2,
+                'errorformat': 'raw', 'gsrinfo': 'totalhits',
                 "generator": "search", "gsrsearch": query, "gsrnamespace": 6,
                 "gsrlimit": self.per_page, "prop": "imageinfo",
                 "iiprop": "url|size|mime|canonicaltitle|extmetadata", "iilimit": 1,
@@ -295,6 +367,9 @@ class WikimediaProvider(ImageSearchProvider):
         return candidates
 
     def normalize_candidate(self, raw: dict[str, Any], query: str, provider_rank: int) -> ImageCandidate | None:
+        if raw.get('missing') is True:
+            self._rejected('missing_file')
+            return None
         pageid = _positive_int(raw.get("pageid"))
         title = str(raw.get("title") or "")
         infos = raw.get("imageinfo")

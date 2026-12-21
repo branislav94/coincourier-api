@@ -8,18 +8,20 @@ import logging
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from config import (
     IMAGE_LICENSE_ALLOWLIST, IMAGE_SEARCH_PROVIDERS, PEXELS_ENABLED, PIXABAY_ENABLED,
-    STOCK_IMAGE_SUBJECT_MODE,
+    STOCK_IMAGE_REUSE_WINDOW_DAYS, STOCK_IMAGE_SUBJECT_MODE,
 )
 from image_search.emergency import VISION_CONTEXT_MISMATCH, stock_safety_reason
 from image_search.license_policy import ImageLicensePolicy
 from image_search.models import ImageCandidate, ImageSearchResult, StockRescueContext
 from image_search.photo_description import normalize_photo_description, photo_subject_from_tags
 from image_search.rescue_relevance import rescue_relevance_match
+from image_search.reuse import UsageIndex
 from image_search.selection import group_ranked_candidates
 from image_search.subject_policy import article_correlation_id, subject_rejection_reason
 from repositories.publication import PublicationRepository
@@ -47,6 +49,80 @@ class StockLibraryResult:
 
 
 @dataclass
+class StockHistory:
+    '''One same-site snapshot drives fresh selection and shared attachment checks.'''
+
+    rows: list[dict[str, Any]]
+    known: UsageIndex
+    recent: UsageIndex
+    recent_media: set[int]
+
+
+def load_stock_history(same_origin: Callable[[str], bool], correlation: str) -> StockHistory | None:
+    '''Separate the recent-use veto from the older stock available for reuse.'''
+    cutoff = datetime.now(timezone.utc).replace(tzinfo=None, microsecond=0) - timedelta(
+        days=max(0, STOCK_IMAGE_REUSE_WINDOW_DAYS),
+    )
+    try:
+        rows = PublicationRepository().recent_published_stock(recent_since=cutoff)
+        return index_stock_history(rows, same_origin, cutoff, correlation)
+    except Exception as exc:
+        logger.warning('[IMG-LIBRARY] article=%s unavailable error_type=%s', correlation, type(exc).__name__)
+        return None
+
+
+def index_stock_history(
+    rows: list[dict[str, Any]], same_origin: Callable[[str], bool], cutoff: datetime, correlation: str,
+) -> StockHistory:
+    '''Index published metadata without trusting an earlier selection decision.'''
+    stored: list[dict[str, Any]] = []
+    known: list[dict[str, Any]] = []
+    recent: list[dict[str, Any]] = []
+    recent_media: set[int] = set()
+    malformed = 0
+    for row in rows:
+        try:
+            media_id = row['wp_media_id']
+            if type(media_id) is not int or media_id <= 0 or not same_origin(row.get('wp_post_url') or ''):
+                continue
+            used = row.get('stock_used_at')
+            if isinstance(used, str):
+                try:
+                    used = datetime.fromisoformat(used)
+                except ValueError:
+                    used = None
+            if isinstance(used, datetime) and used.tzinfo:
+                used = used.astimezone(timezone.utc).replace(tzinfo=None)
+            cooling = not isinstance(used, datetime) or used >= cutoff
+            if cooling:
+                recent_media.add(media_id)
+            raw = row['wp_media_metadata_json']
+            meta = raw if isinstance(raw, dict) else json.loads(raw)
+            if not isinstance(meta, dict):
+                continue
+            if meta.get('provider') in ('pexels', 'pixabay'):
+                stored.append({**row, 'wp_media_metadata_json': meta})
+            elif cooling:
+                recent.append(meta)
+        except (AttributeError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+            malformed += 1
+    if malformed:
+        logger.info('[IMG-LIBRARY] article=%s invalid_history_rows=%s', correlation, malformed)
+    # A recent reference can lack metadata. Recover its identities and hashes
+    # from older uses of that same attachment before considering a new upload.
+    for row in stored:
+        meta = row['wp_media_metadata_json']
+        if row['wp_media_id'] in recent_media:
+            recent.append(meta)
+        else:
+            known.append(meta)
+    return StockHistory(
+        stored, UsageIndex(known + recent, [], source='published_stock'),
+        UsageIndex(recent, [], source='published_stock'), recent_media,
+    )
+
+
+@dataclass
 class _Photo:
     '''One published attachment, with rank zero denoting the most recent use.'''
 
@@ -58,10 +134,7 @@ class _Photo:
 
 def _photo(row: dict[str, Any], rank: int) -> _Photo | None:
     '''Rebuild a provider candidate using the original photo evidence, never the old story.'''
-    raw = row['wp_media_metadata_json']
-    meta = raw if isinstance(raw, dict) else json.loads(raw)
-    if not isinstance(meta, dict):
-        return None
+    meta = row['wp_media_metadata_json']
     provider = meta.get('provider')
     if provider not in IMAGE_SEARCH_PROVIDERS or not {'pexels': PEXELS_ENABLED, 'pixabay': PIXABAY_ENABLED}.get(provider):
         return None
@@ -106,8 +179,7 @@ def _photo(row: dict[str, Any], rank: int) -> _Photo | None:
 
 
 def _ranked(
-    rows: list[dict[str, Any]], article: dict[str, Any], result: ImageSearchResult,
-    same_origin: Callable[[str], bool],
+    history: StockHistory, article: dict[str, Any], result: ImageSearchResult,
 ) -> list[_Photo]:
     '''Prefer direct stock and rotate by the most recent use of each linked asset.'''
     context = result.rescue_context or StockRescueContext()
@@ -120,16 +192,24 @@ def _ranked(
     seen: dict[int, _Photo] = {}
     evidence: list[ImageCandidate] = []
     photos: dict[int, _Photo] = {}
+    cooldown = [index for index in (history.recent, context.recent) if index]
     malformed = 0
-    for rank, row in enumerate(rows):
+    for rank, row in enumerate(history.rows):
         try:
             media_id = row['wp_media_id']
-            if type(media_id) is not int or media_id <= 0 or not same_origin(row.get('wp_post_url') or ''):
-                continue
             photo = _photo(row, rank)
             if not photo:
                 continue
             evidence.append(photo.candidate)
+            meta = photo.metadata
+            if media_id in history.recent_media or any(
+                media_id in index.wp_ids
+                or index.content_reason(meta.get('content_sha256'), meta.get('perceptual_hash'))
+                or meta.get('prepared_sha256') in index.sha
+                for index in cooldown
+            ):
+                blocked.add(id(photo.candidate))
+                continue
             if stock_safety_reason(photo.candidate, safety):
                 continue
             previous = seen.get(media_id)
@@ -145,13 +225,18 @@ def _ranked(
     if malformed:
         logger.info('[IMG-LIBRARY] invalid_history_rows=%s', malformed)
 
+    logger.info(
+        '[IMG-LIBRARY] article=%s stock_rows=%s recent_media=%s excluded=%s',
+        result.article_correlation_id, len(history.rows), len(history.recent_media), len(blocked),
+    )
     candidates = [photo.candidate for photo in photos.values()]
     ranked: list[_Photo] = []
     for group in group_ranked_candidates(candidates, evidence + context.observed):
         # The same asset can appear under several delivery URLs. A failed CDN
         # download still permits a verified local copy. Contrary evidence does not.
         if any(
-            id(c) in blocked or rescue_relevance_match(c, article) == 'relevance_no_subject_match'
+            id(c) in blocked or any(index.identity_reason(c) for index in cooldown)
+            or rescue_relevance_match(c, article) == 'relevance_no_subject_match'
             or subject_rejection_reason(
                 c, article, mode=STOCK_IMAGE_SUBJECT_MODE, route='rescue',
                 correlation=result.article_correlation_id,
@@ -170,14 +255,15 @@ def _ranked(
 
 
 def reuse_published_stock(
-    article: dict[str, Any], result: ImageSearchResult, *, same_origin: Callable[[str], bool],
+    article: dict[str, Any], result: ImageSearchResult, *, history: StockHistory | None,
     reject_crop: Callable[[bytes, dict[str, Any]], bool] | None = None,
 ) -> StockLibraryResult:
     '''Report whether an eligible attachment was found or every choice was ruled out.'''
     correlation = result.article_correlation_id or article_correlation_id(article)
+    if history is None:
+        return StockLibraryResult('unavailable')
     try:
-        rows = PublicationRepository().recent_published_stock()
-        choices = _ranked(rows, article, result, same_origin)
+        choices = _ranked(history, article, result)
     except Exception as exc:
         logger.warning('[IMG-LIBRARY] article=%s unavailable error_type=%s', correlation, type(exc).__name__)
         return StockLibraryResult('unavailable')
@@ -189,9 +275,14 @@ def reuse_published_stock(
             # exhaustion, but a later attachment can still supply the image.
             unavailable += 1
             continue
+        crop_hash = hashlib.sha256(crop).hexdigest()
+        recent = result.rescue_context.recent if result.rescue_context else None
+        if crop_hash in history.recent.sha or (recent and crop_hash in recent.sha):
+            logger.info('[IMG-LIBRARY] article=%s recent_crop media_id=%s', correlation, photo.media_id)
+            continue
         meta = {key: photo.metadata[key] for key in _STOCK_FIELDS if key in photo.metadata}
         meta.update(
-            stock_library_reused=True, prepared_sha256=hashlib.sha256(crop).hexdigest(),
+            stock_library_reused=True, prepared_sha256=crop_hash,
             credit_text=meta['attribution_text'], provider_attribution_text=meta['attribution_text'],
             credit_url=meta['source_page_url'], credit_name=meta['creator_name'],
             provider_asset_id=meta['asset_id'], openai_fallback_used=False,
@@ -211,6 +302,6 @@ def reuse_published_stock(
         outcome = StockLibraryResult('exhausted')
     logger.info(
         '[IMG-LIBRARY] article=%s %s rows=%s eligible=%s checks=%s unavailable=%s',
-        correlation, outcome.status, len(rows), len(choices), min(len(choices), _MAX_ATTACHMENT_CHECKS), unavailable,
+        correlation, outcome.status, len(history.rows), len(choices), min(len(choices), _MAX_ATTACHMENT_CHECKS), unavailable,
     )
     return outcome

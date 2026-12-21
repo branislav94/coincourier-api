@@ -21,7 +21,7 @@ from .license_policy import ImageLicensePolicy
 from .models import DownloadedImage, ImageCandidate, ImageSearchResult, RescueValidationResult
 from .emergency import (
     VISION_CONTEXT_MISMATCH, create_rescue_context, emergency_summary, hard_fail_group, hard_fail_transport,
-    mark_soft_rejection, record_download_failure, remember_download, validation_outcome,
+    history_content_reason, record_download_failure, remember_download, validation_outcome,
 )
 from .provider import ImageSearchProvider, ProviderUnavailable
 from .queries import STOPWORDS, build_image_queries
@@ -29,9 +29,7 @@ from .registry import build_provider_registry
 from .reuse import (
     PHASH_REUSE_DISTANCE,
     candidate_identity_values,
-    candidate_recent_local_usage,
-    candidate_recent_wp_usage,
-    downloaded_recent_local_usage,
+    UsageIndex,
     load_image_usage,
     load_recent_wp_image_usage,
 )
@@ -50,6 +48,8 @@ _THEMATIC_QUERY = 'cryptocurrency coins'
 def _fallback_query(article: dict) -> str:
     '''Spend the existing final query on subjects that can actually qualify.'''
     event = specific_stock_topic(article)
+    if event == 'tokenized_equity':
+        return 'tokenized stocks'
     if event == 'wallet':
         return 'cryptocurrency hardware wallet'
     if event == 'security':
@@ -223,6 +223,7 @@ def search_images(
     downloader: ImageDownloader | None = None,
     local_usage: list[dict] | None = None,
     recent_wp_usage: list[dict] | None = None,
+    published: UsageIndex | None = None,
     license_policy: ImageLicensePolicy | None = None,
     post_download_validator: Callable[[ImageCandidate, DownloadedImage], bool | RescueValidationResult] | None = None,
     global_candidate_limit: int = IMAGE_GLOBAL_CANDIDATE_LIMIT,
@@ -250,6 +251,19 @@ def search_images(
     check_relevance = IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE
     fallback_query = _fallback_query(article) if check_relevance else ''
     matches: dict[int, str] = {}
+    local_entries = load_image_usage() if local_usage is None and provider_list else (local_usage or [])
+    wp_entries = load_recent_wp_image_usage() if recent_wp_usage is None and provider_list else (recent_wp_usage or [])
+    recent = UsageIndex(local_entries, wp_entries)
+
+    def group_history(members: list[ImageCandidate]) -> str:
+        '''A known asset cannot suppress discovery of a fresh alternative.'''
+        for history in (recent, published):
+            if history:
+                for member in members:
+                    if reason := history.identity_reason(member):
+                        return reason
+        return ''
+
     with ThreadPoolExecutor(max_workers=max(1, min(3, len(provider_list)))) as executor:
         for thematic_round in (False, True):
             round_providers = provider_list
@@ -257,10 +271,10 @@ def search_images(
             if thematic_round:
                 if not fallback_query or fallback_query in queries:
                     break
-                # Low-scoring and recently used photos can still win rescue.
+                # Only fresh, eligible photos can short-circuit the last query.
                 initial = [candidate for candidates in collected.values() for candidate in candidates]
                 if any(
-                    not _has_relevance_conflict(group, matches) and any(
+                    not group_history(group.members) and not _has_relevance_conflict(group, matches) and any(
                         matches[id(candidate)] in ('direct', 'thematic')
                         and not _metadata_rejection(candidate, policy)
                         and not context_rejection_reason(candidate, article)
@@ -305,8 +319,6 @@ def search_images(
                 elif stats['raw'] == 0:
                     logger.info('[IMG-V2] article=%s provider=%s reason=provider_no_results', correlation, name)
 
-    local_entries = load_image_usage() if local_usage is None and provider_list else (local_usage or [])
-    wp_entries = load_recent_wp_image_usage() if recent_wp_usage is None and provider_list else (recent_wp_usage or [])
     rejection_counts: Counter[str] = Counter()
     ordered: list[ImageCandidate] = []
     observed = [candidate for name in provider_names for candidate in collected.get(name, [])]
@@ -348,7 +360,7 @@ def search_images(
     rescue_context = create_rescue_context(
         observed,
         provider_precedence=provider_names, downloader=image_downloader, license_policy=policy,
-        local_usage=local_entries, recent_wp_usage=wp_entries, article_correlation_id=correlation,
+        recent=recent, published=published, article_correlation_id=correlation,
         article_context=article, thematic_ids=thematic_ids,
     )
     attempt_plan: list[tuple[int, ImageCandidate]] = []
@@ -358,10 +370,8 @@ def search_images(
             reason = "context_mismatch"
         elif matches and _has_relevance_conflict(group, matches):
             reason = 'relevance_no_subject_match'
-        elif any(candidate_recent_local_usage(member, local_entries) for member in group.members):
-            reason = "local_history_identity_reuse"
-        elif any(candidate_recent_wp_usage(member, wp_entries) for member in group.members):
-            reason = "wordpress_history_reuse"
+        else:
+            reason = group_history(group.members)
         seen_transports: set[tuple[str, str]] = set()
         for candidate in group.variants:
             if reason:
@@ -384,9 +394,7 @@ def search_images(
     for group_index, candidate in attempt_plan:
         if group_index in blocked_groups:
             _reject(candidate, blocked_groups[group_index], rejection_counts, provider_stats, correlation)
-            mark_soft_rejection(rescue_context, candidate, blocked_groups[group_index], group=True)
-            if blocked_groups[group_index] == "duplicate_content":
-                hard_fail_group(rescue_context, candidate, "duplicate_content")
+            hard_fail_group(rescue_context, candidate, blocked_groups[group_index])
             continue
         if attempts >= max(0, global_candidate_limit):
             budget_exhausted = True
@@ -414,15 +422,9 @@ def search_images(
                 )
             continue
         remember_download(rescue_context, candidate, downloaded)
-        prior_usage = downloaded_recent_local_usage(downloaded, local_entries)
-        if prior_usage:
-            reason = (
-                "local_history_sha_reuse"
-                if prior_usage.get("content_sha256") == downloaded.content_sha256
-                else "local_history_dhash_reuse"
-            )
+        if reason := history_content_reason(rescue_context, downloaded):
             _reject(candidate, reason, rejection_counts, provider_stats, correlation)
-            mark_soft_rejection(rescue_context, candidate, reason, group=True)
+            hard_fail_group(rescue_context, candidate, reason)
             blocked_groups[group_index] = reason
             seen_downloads.append((group_index, downloaded))
             continue
@@ -441,7 +443,7 @@ def search_images(
                 download_accepted, validation_reason = False, 'conversion_failed'
             if not download_accepted:
                 _reject(candidate, validation_reason, rejection_counts, provider_stats, correlation)
-                if validation_reason == VISION_CONTEXT_MISMATCH:
+                if validation_reason in {VISION_CONTEXT_MISMATCH, 'duplicate_content'}:
                     blocked_groups[group_index] = validation_reason
                     hard_fail_group(rescue_context, candidate, validation_reason)
                 else:
