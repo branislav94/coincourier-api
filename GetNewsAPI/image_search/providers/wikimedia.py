@@ -6,6 +6,7 @@ import logging
 import math
 import re
 from typing import Any
+import unicodedata
 from urllib.parse import parse_qsl, quote, urlsplit
 from xml.etree import ElementTree
 
@@ -22,6 +23,17 @@ from ..provider import ImageSearchProvider, ProviderUnavailable
 WIKIMEDIA_SEARCH_URL = "https://commons.wikimedia.org/w/api.php"
 WIKIMEDIA_USER_AGENT = IMAGE_SEARCH_USER_AGENT
 logger = logging.getLogger(__name__)
+# CirrusSearch signals timeouts as warnings even when it returns some pages.
+# Treat those pages as incomplete until a fresh request succeeds.
+_TRANSIENT_CODES = frozenset({
+    'ratelimited', 'cirrussearch-backend-error', 'cirrussearch-too-busy-error',
+    'cirrussearch-timed-out', 'search-error',
+})
+_SAFE_ERROR_CODES = _TRANSIENT_CODES | {
+    'maxlag', 'badvalue', 'permissiondenied', 'readapidenied', 'badinteger',
+    'nosrsearch', 'nogsrsearch', 'search-title-disabled', 'search-text-disabled',
+    'cirrussearch-parse-error', 'cirrussearch-keyword-prefix-ns-mismatch',
+}
 EXTMETADATA_FIELDS = (
     "Artist|Credit|Attribution|AttributionRequired|LicenseShortName|LicenseUrl|UsageTerms|"
     "Copyrighted|NonFree|ObjectName|ImageDescription|Restrictions|DeletionReason"
@@ -236,15 +248,25 @@ class WikimediaProvider(ImageSearchProvider):
         '''Return a safe diagnostic, never API messages, titles or arbitrary upstream codes.'''
         if not isinstance(data, dict):
             return 'invalid_envelope'
+        warnings = data.get('warnings', [])
+        if not isinstance(warnings, list):
+            return 'unexpected_warning'
+        timed_out = False
+        for item in warnings:
+            code = item.get('code') if isinstance(item, dict) else None
+            if code == 'cirrussearch-timed-out':
+                timed_out = True
+            elif code not in ('deprecation', 'deprecation-help'):
+                return 'unexpected_warning'
         if 'error' in data or 'errors' in data:
             code = (cls._api_error(data) or {}).get('code')
-            return code if code in ('maxlag', 'ratelimited', 'badvalue', 'permissiondenied') else 'api_error'
-        warnings = data.get('warnings')
-        if warnings and not (isinstance(warnings, list) and all(
-            isinstance(item, dict) and item.get('code') in ('deprecation', 'deprecation-help')
-            for item in warnings
-        )):
-            return 'unexpected_warning'
+            if isinstance(code, str) and code in _SAFE_ERROR_CODES:
+                return code
+            if isinstance(code, str) and code.startswith('internal_api_error_'):
+                return 'internal_api_error'
+            return 'api_error'
+        if timed_out:
+            return 'cirrussearch-timed-out'
         # An empty generator can omit query entirely or emit only searchinfo.
         # Never interpret a partial batch, ignored parameter, or malformed page list as exhaustion.
         complete = data.get('batchcomplete') is True or data.get('batchcomplete') == ''
@@ -316,15 +338,13 @@ class WikimediaProvider(ImageSearchProvider):
 
     @classmethod
     def _payload_retry_delay(cls, data: dict[str, Any]) -> float | None:
-        """Retry only MediaWiki's recognized temporary failures, never raw info."""
-        error = cls._api_error(data)
-        if error is None:
-            return None
-        code = error.get("code")
-        if code == "ratelimited":
+        '''Share the HTTP retry limit and Retry-After policy for temporary API failures.'''
+        issue = cls._payload_issue(data)
+        if issue in _TRANSIENT_CODES:
             return 5.0
-        if code != "maxlag":
+        if issue != 'maxlag':
             return None
+        error = cls._api_error(data) or {}
         try:
             details = error.get('data')
             lag = float(error.get('lag', details.get('lag', 5.0) if isinstance(details, dict) else 5.0))
@@ -333,25 +353,40 @@ class WikimediaProvider(ImageSearchProvider):
         return min(30.0, max(5.0, lag)) if math.isfinite(lag) else 5.0
 
     def search(self, query: str) -> list[ImageCandidate]:
+        '''Request a bounded File namespace batch with explicit full-text search and no snippets.'''
         self.last_search_stats = {"raw": 0, "normalized": 0}
         self.last_search_rejections = {}
         if not self.enabled:
             return []
+        query = unicodedata.normalize('NFC', ' '.join(query.split()))
+        if not query:
+            raise ProviderUnavailable(self.provider_name, 'invalid_response')
+        api_retries = 0
+
+        def retry_delay(payload: dict[str, Any]) -> float | None:
+            '''Only the HTTP request path invokes this hook, never cache validation.'''
+            nonlocal api_retries
+            delay = self._payload_retry_delay(payload)
+            if delay is not None:
+                api_retries += 1
+            return delay
+
         data = self.client.get_json(
             self.provider_name, query, WIKIMEDIA_SEARCH_URL,
             headers={'User-Agent': WIKIMEDIA_USER_AGENT, 'Accept': 'application/json'},
             classify_edge_denials=True,
+            allow_redirects=False,
             params={
-                "action": "query", "format": "json", "formatversion": 2,
-                'errorformat': 'raw', 'gsrinfo': 'totalhits',
-                "generator": "search", "gsrsearch": query, "gsrnamespace": 6,
-                "gsrlimit": self.per_page, "prop": "imageinfo",
-                "iiprop": "url|size|mime|canonicaltitle|extmetadata", "iilimit": 1,
-                "iiextmetadatalanguage": "en", "iiextmetadatafilter": EXTMETADATA_FIELDS,
-                "maxlag": 5,
+                'action': 'query', 'format': 'json', 'formatversion': 2,
+                'errorformat': 'raw', 'maxlag': 5,
+                'generator': 'search', 'gsrsearch': query, 'gsrnamespace': 6,
+                'gsrwhat': 'text', 'gsrinfo': 'totalhits', 'gsrprop': 'size',
+                'gsrlimit': self.per_page, 'prop': 'imageinfo',
+                'iiprop': 'url|size|mime|canonicaltitle|extmetadata', 'iilimit': 1,
+                'iiextmetadatalanguage': 'en', 'iiextmetadatafilter': EXTMETADATA_FIELDS,
             },
             payload_validator=self._validate_payload,
-            payload_retry_delay=self._payload_retry_delay,
+            payload_retry_delay=retry_delay,
         )
         # Also validate injected/mock clients, without depending on their internals.
         if not self._validate_payload(data):
@@ -364,6 +399,14 @@ class WikimediaProvider(ImageSearchProvider):
             if (item := self.normalize_candidate(page, query, rank)) is not None
         ]
         self.last_search_stats["normalized"] = len(candidates)
+        if getattr(self.client, 'last_cache_hit', None) is False:
+            logger.info('[IMG-V2] provider=wikimedia search_complete=true raw=%d normalized=%d',
+                        len(pages), len(candidates))
+        if api_retries:
+            logger.info(
+                '[IMG-V2] provider=wikimedia search_recovered=True api_retries=%d raw=%d normalized=%d',
+                api_retries, len(pages), len(candidates),
+            )
         return candidates
 
     def normalize_candidate(self, raw: dict[str, Any], query: str, provider_rank: int) -> ImageCandidate | None:

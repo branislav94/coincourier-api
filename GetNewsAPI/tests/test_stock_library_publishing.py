@@ -148,6 +148,41 @@ class StockLibraryPublishingTests(unittest.TestCase):
         '''The below-threshold path must use the same durable cooldown.'''
         self._try_recent_pixabay(1.5)
 
+    def test_fresh_strict_match_still_precedes_library(self) -> None:
+        '''A new strict match needs no attachment lookups or emergency downloads.'''
+        item = stock('pexels', '8521', 0.95)
+        item.subject_text = item.photo_description = 'Bitcoin coin'
+        self.provider.items = [item]
+        self.upload.return_value = 8522
+        with patch.object(publisher, 'STOCK_IMAGE_VISION_MODE', 'off'):
+            media_id, metadata = self._select(FixtureDownloads([(item, 'orange')]))
+        self.assertEqual(media_id, 8522)
+        self.assertTrue(metadata['strict_stock_selected'])
+        self.assertEqual(metadata['stock_library_status'], 'not_attempted')
+        self.assertFalse(metadata['emergency_stock_rescue_attempted'])
+        self.load.assert_not_called()
+        self.upload.assert_called_once()
+        self.generate.assert_not_called()
+
+    def test_unverified_attachment_still_allows_fresh_safe_rescue(self) -> None:
+        '''A broken attachment blocks generation without blocking a relevant rescue.'''
+        item = stock('pexels', '8521', 0.65)
+        item.subject_text = item.photo_description = 'Bitcoin coin'
+        item.provider_threshold = 1.5
+        self.provider.items = [item]
+        self.upload.return_value = 8522
+        self.load.side_effect = [None, None]
+        with patch.object(publisher, 'STOCK_IMAGE_VISION_MODE', 'off'):
+            media_id, metadata = self._select(FixtureDownloads([(item, 'orange')]))
+        self.assertEqual(media_id, 8522)
+        self.assertEqual(metadata['stock_library_status'], 'attachment_unavailable')
+        self.assertTrue(metadata['emergency_selected'])
+        self.assertEqual(metadata['stock_relevance'], 'direct')
+        self.assertEqual(metadata['emergency_download_attempts'], 1)
+        self.assertEqual(self.load.call_count, 2)
+        self.upload.assert_called_once()
+        self.generate.assert_not_called()
+
     def test_expired_pixabay_reuses_original_id_then_restarts_cooldown(self) -> None:
         '''Rediscover an older asset, reuse it once, then rotate without a new upload.'''
         photo = PixabayProvider(enabled=False).normalize_candidate({

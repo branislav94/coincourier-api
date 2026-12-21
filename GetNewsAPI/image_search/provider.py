@@ -32,6 +32,7 @@ class ProviderUnavailable(RuntimeError):
         content_type: str | None = None,
         server_cloudflare: bool = False,
         cf_ray_present: bool = False,
+        cf_challenge: bool = False,
     ) -> None:
         self.provider = re.sub(r"[^a-z0-9_-]", "", (provider or "provider").lower()) or "provider"
         self.reason = reason if reason in SAFE_FAILURE_REASONS else "request_error"
@@ -40,6 +41,7 @@ class ProviderUnavailable(RuntimeError):
         self.content_type = content_type if content_type in {"text/html", "application/json", "other"} else None
         self.server_cloudflare = bool(server_cloudflare)
         self.cf_ray_present = bool(cf_ray_present)
+        self.cf_challenge = bool(cf_challenge)
         parts = [f"provider={self.provider}", f"reason={self.reason}"]
         if self.status_code is not None:
             parts.append(f"status={self.status_code}")
@@ -50,6 +52,7 @@ class ProviderUnavailable(RuntimeError):
                 f"content_type={self.content_type}",
                 f"server_cloudflare={str(self.server_cloudflare).lower()}",
                 f"cf_ray_present={str(self.cf_ray_present).lower()}",
+                f'cf_challenge={str(self.cf_challenge).lower()}',
             ))
         super().__init__(" ".join(parts))
 

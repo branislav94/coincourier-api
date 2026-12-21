@@ -21,6 +21,7 @@ def _row(
 ) -> dict[str, Any]:
     '''Model a V2 publication saved before crop hashes were introduced.'''
     photo = stock(provider, str(media), 0.94)
+    photo.source_page_url = fields.pop('source_page_url', photo.source_page_url)
     credit = f'Photo by {photo.creator_name} on Pexels: {photo.source_page_url}'
     if provider == 'pixabay':
         credit = f'Image by {photo.creator_name} on Pixabay: {photo.source_page_url}'
@@ -53,6 +54,8 @@ class StockLibraryTests(unittest.TestCase):
         '''Stub only history and read-only attachment retrieval.'''
         self.history = self.enterContext(patch.object(library.PublicationRepository, 'recent_published_stock'))
         self.read = self.enterContext(patch.object(library, 'load_stock_attachment', return_value=b'crop'))
+        self.enterContext(patch.object(library, 'load_image_usage', return_value=[]))
+        self.enterContext(patch.object(library, 'load_recent_wp_image_usage', return_value=[]))
 
     def _select(
         self, *rows: dict[str, Any], context: StockRescueContext | None = None,
@@ -81,7 +84,7 @@ class StockLibraryTests(unittest.TestCase):
             21, 'bitcoin', provider='pixabay', subject_text='bitcoin, cryptocurrency, eth, ethereum',
             stock_relevance='direct',
         )
-        ethereum = _row(22, 'Ethereum coin')
+        ethereum = _row(22, 'Ethereum coin', source_page_url='https://www.pexels.com/photo/ethereum-22/')
         self.assertIsNone(self._select(bitcoin, article=article))
         self.read.assert_not_called()
         # The older Bitcoin row would win the rotation if both still ranked as direct.
@@ -157,6 +160,42 @@ class StockLibraryTests(unittest.TestCase):
         self.assertTrue(history.recent.identity_reason(stock('pexels', '1', 0.95)))
         self.assertIsNone(library.reuse_published_stock(ARTICLE, ImageSearchResult(), history=history).selected)
         self.read.assert_not_called()
+
+    def test_retry_cooldown_covers_aliases_and_changed_delivery(self) -> None:
+        '''Even a new WP ID cannot bypass a recent identity, crop or photo fingerprint.'''
+        recent = _row(
+            1, identity_aliases=['pixabay:7102'], prepared_sha256='a' * 64,
+            content_sha256='b' * 64, perceptual_hash='ff00000000000000',
+        )
+        history = _history({**recent, 'stock_used_at': '2026-12-10'})
+        pending = json.loads(_row(2)['wp_media_metadata_json'])
+        for fields in (
+            {'identity_aliases': ['pixabay:7102']}, {'identity_aliases': ['pexels:1']},
+            {'prepared_sha256': 'a' * 64}, {'content_sha256': 'b' * 64},
+            {'perceptual_hash': 'ff0000000000001f'},
+        ):
+            with self.subTest(fields=fields):
+                self.assertFalse(library.saved_stock_eligible(history, 2, {**pending, **fields}, ARTICLE))
+        self.assertTrue(library.saved_stock_eligible(history, 2, pending, ARTICLE))
+
+    def test_retry_checks_indirect_alias_and_wordpress_cooldown(self) -> None:
+        '''An older identity bridge or a recent upload must still exclude a pending shared photo.'''
+        pending = json.loads(_row(1)['wp_media_metadata_json'])
+        history = _history(
+            {**_row(2), 'stock_used_at': '2026-12-10'}, _row(1),
+            _row(3, identity_aliases=['pexels:1', 'pexels:2']),
+        )
+        self.assertFalse(library.saved_stock_eligible(history, 1, pending, ARTICLE))
+        with patch.object(library, 'load_recent_wp_image_usage', return_value=[{'ID': 1}]):
+            self.assertFalse(library.saved_stock_eligible(_history(_row(1)), 1, pending, ARTICLE))
+
+    def test_second_reuse_keeps_original_source_post(self) -> None:
+        '''The last post to reuse a shared attachment must not claim its provenance.'''
+        prior = _row(10, stock_library_reused=True, stock_library_source_post_id=100)
+        selected = self._select({**prior, 'wp_post_id': 200})
+        assert selected is not None
+        self.assertEqual(selected[0], 10)
+        self.assertEqual(selected[1]['stock_library_source_post_id'], 100)
 
     def test_live_alias_cannot_bridge_to_a_recent_library_photo(self) -> None:
         '''A provider alias connecting two different media IDs preserves the most recent use.'''

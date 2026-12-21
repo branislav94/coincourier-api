@@ -47,6 +47,133 @@ def provider_fixture(responses, **overrides):
 
 
 class OpenverseTransportTests(unittest.TestCase):
+    def test_shared_grant_renews_before_expiry(self) -> None:
+        '''Repeated articles on one worker can reuse a valid grant, never an expired one.'''
+        state = OpenverseCooldown()
+        settings = dict(client_id='private-id', client_secret='private-secret', cooldown=state)
+        first, _, initial = provider_fixture([
+            response(payload={'access_token': 'private-token', 'expires_in': '100'}), response(),
+        ], **settings)
+        second, _, later = provider_fixture([
+            response(), response(payload={'access_token': 'renewed', 'expires_in': 300}), response(),
+        ], **settings)
+        with patch('image_search.providers.openverse.time.monotonic', return_value=100) as clock:
+            first.search('ether')
+            clock.return_value = 180
+            second.search('bitcoin')
+            clock.return_value = 190
+            second.search('solana')
+        self.assertEqual(initial.request.call_count, 2)
+        reuse, renew, search = later.request.call_args_list
+        self.assertEqual(reuse.kwargs['headers']['Authorization'], 'Bearer private-token')
+        self.assertEqual(renew.args[0], 'POST')
+        self.assertEqual(search.kwargs['headers']['Authorization'], 'Bearer renewed')
+        self.assertNotIn('private', repr(state))
+        self.assertNotIn('renewed', repr(state.grant))
+
+    def test_grant_isolated_on_credential_or_route_change(self) -> None:
+        '''Even explicitly shared worker state cannot transfer a grant to a different scope.'''
+        for override in (
+            {'client_id': 'new-id'}, {'client_secret': 'new-secret'},
+            {'token_url': 'https://auth.example/token/'}, {'api_base_url': 'https://api.example/v1/'},
+            {'https_proxy': 'https://proxy.example'},
+        ):
+            with self.subTest(field=next(iter(override))):
+                settings = dict(client_id='id', client_secret='secret', cooldown=OpenverseCooldown())
+                first, _, _ = provider_fixture([response(payload={'access_token': 'a'}), response()], **settings)
+                second, _, later = provider_fixture(
+                    [response(payload={'access_token': 'b'}), response()], **(settings | override),
+                )
+                first.search('ethereum')
+                second.search('solana')
+                self.assertEqual(later.request.call_args_list[0].args[0], 'POST')
+                self.assertEqual(later.request.call_args.kwargs['headers']['Authorization'], 'Bearer b')
+
+    def test_only_a_reused_grant_refreshes_on_401_and_only_once(self) -> None:
+        '''Never downgrade to anonymous search, even after a second rejection.'''
+        for accepted in (True, False):
+            with self.subTest(accepted=accepted):
+                provider, _, session = provider_fixture([
+                    response(payload={'access_token': 'first'}), response(), response(401),
+                    response(payload={'access_token': 'second'}), response(200 if accepted else 401),
+                ], client_id='id', client_secret='secret')
+                provider.search('ether')
+                if accepted:
+                    self.assertEqual(provider.search('solana'), [])
+                else:
+                    with self.assertRaises(ProviderUnavailable) as failure:
+                        provider.search('solana')
+                    self.assertEqual(failure.exception.reason, 'authentication_failed')
+                self.assertEqual([call.args[0] for call in session.request.call_args_list],
+                                 ['POST', 'GET', 'GET', 'POST', 'GET'])
+                self.assertEqual(session.request.call_args.kwargs['headers']['Authorization'], 'Bearer second')
+
+    def test_static_and_new_bearers_never_trigger_refresh_on_401(self) -> None:
+        '''A diagnostic token or new grant is never repeatedly exchanged on rejection.'''
+        for fixed in ('static', ''):
+            responses = [] if fixed else [response(payload={'access_token': 'fresh'})]
+            provider, _, session = provider_fixture(
+                responses + [response(401)], client_id='id', client_secret='secret', access_token=fixed,
+            )
+            with self.assertRaises(ProviderUnavailable):
+                provider.search('ether')
+            self.assertEqual(session.request.call_count, len(responses) + 1)
+
+    def test_invalid_grant_metadata_prevents_bearer_use(self) -> None:
+        '''Reject expired or malformed grants before sending authorization headers.'''
+        for fields in ({'expires_in': 0}, {'expires_in': True}, {'expires_in': 'no'}, {'token_type': 'other'}):
+            provider, _, session = provider_fixture(
+                [response(payload={'access_token': 'private', **fields})], client_id='id', client_secret='secret',
+            )
+            with self.assertRaises(ProviderUnavailable):
+                provider.search('ether')
+            self.assertEqual(session.request.call_count, 1)
+
+    def test_challenge_does_not_retry_even_on_retryable_http_status(self) -> None:
+        '''The challenge header outranks HTTP retries. Cooldown does not count as recovery.'''
+        denied = response(503, headers={'Content-Type': 'text/html', 'cf-mitigated': 'challenge'})
+        provider, client, session = provider_fixture([denied], client_id='id', client_secret='secret')
+        client.max_retries = 2
+        client.sleeper = Mock()
+        with self.assertRaises(ProviderUnavailable) as failure:
+            provider.search('ether')
+        self.assertEqual(failure.exception.reason, 'edge_access_denied')
+        self.assertTrue(failure.exception.cf_challenge)
+        with self.assertRaises(ProviderUnavailable) as skipped:
+            provider.search('solana')
+        self.assertIsNone(skipped.exception.status_code)
+        self.assertEqual(session.request.call_count, 1)
+        denied.json.assert_not_called()
+        client.sleeper.assert_not_called()
+
+    def test_cached_search_is_not_fresh_provider_evidence(self) -> None:
+        '''Only an actual validated request gets the completion marker.'''
+        provider, client, session = provider_fixture([response()])
+        with self.assertLogs('image_search.providers.openverse', 'INFO') as logs:
+            with patch.object(client, '_read_cache', return_value={'results': []}):
+                provider.search('ether')
+            provider.search('solana')
+        self.assertEqual(session.request.call_count, 1)
+        self.assertEqual(sum('search_complete=true' in line for line in logs.output), 1)
+
+    def test_unfinished_first_page_never_authorizes_generation(self) -> None:
+        '''Positive hits and an empty first page must fail without caching an empty search.'''
+        provider, client, _ = provider_fixture([response(payload={'result_count': 2, 'results': []})])
+        with patch.object(client, '_write_cache') as write:
+            result = search_images({'title': 'Ethereum holdings'}, providers=[provider],
+                                   local_usage=[], recent_wp_usage=[])
+        self.assertIn('invalid_response', result.provider_failures['openverse'])
+        self.assertFalse(result.generation_allowed)
+        self.assertFalse(result.all_available_providers_exhausted)
+        write.assert_not_called()
+
+    def test_whitespace_configuration_cannot_downgrade_to_anonymous(self) -> None:
+        '''Treat misconfigured credentials separately from an operator choosing anonymous access.'''
+        provider, _, session = provider_fixture([], client_id=' ', client_secret='   ')
+        with self.assertRaises(ProviderUnavailable):
+            provider.search('bitcoin')
+        session.request.assert_not_called()
+
     def test_missing_credentials_use_direct_anonymous_official_api(self):
         provider, _client, session = provider_fixture([response()])
         self.assertEqual(provider.search("bitcoin"), [])
@@ -245,7 +372,9 @@ class OpenverseTransportTests(unittest.TestCase):
         WikimediaProvider(client=client, enabled=True).search("bitcoin")
         for call in session.request.call_args_list[1:]:
             self.assertNotIn("proxies", call.kwargs)
-            self.assertNotIn("allow_redirects", call.kwargs)
+        for call in session.request.call_args_list[1:3]:
+            self.assertNotIn('allow_redirects', call.kwargs)
+        self.assertIs(session.request.call_args_list[3].kwargs['allow_redirects'], False)
         self.assertEqual(session.proxies, {"https": "https://other-provider-proxy.example"})
 
     def test_direct_request_overrides_ambient_proxy_without_changing_session(self):

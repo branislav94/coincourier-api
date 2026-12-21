@@ -100,13 +100,19 @@ before the next identity group. Each provider/URL attempt consumes the shared
 budget, and a selected alternate retains its own source, license and attribution.
 Provider failures and untried candidates remaining after the global
 download-attempt budget prevent confirmed exhaustion and continue to block
-normal generation. After strict stock fails, the separate emergency phase uses
-only fresh candidates that pass the same safety checks. Tier 0 covers
+normal generation.
+
+With library reuse enabled and a positive emergency budget, verify that
+the publisher reads history before fresh selection. After a strict miss,
+it checks eligible shared attachments before emergency rescue. Verify the
+original media ID and credit, the last use outside the cooldown window and
+no new upload. A pending post must reselect if another post used its saved
+attachment during the cooldown.
+
+Emergency rescue uses fresh candidates that pass the same safety checks. Tier 0 covers
 unattempted deliveries meeting their thresholds. Tier 1 covers qualifying
 below-threshold stock. Recent identities and duplicate content stay blocked
-in both tiers. With library reuse enabled and a positive rescue budget,
-check that the publisher reads history before fresh selection. After rescue,
-an eligible older attachment must keep its original WordPress ID and credit.
+in both tiers.
 Automatic V2 generation requires confirmed exhaustion of all three stages.
 A provider failure blocks generation. If no required image is available,
 the publisher stops before creating the post.
@@ -134,8 +140,8 @@ yield merely because a provider was called. Preserve fresh DEV comparison data
 for the same measurement window where available.
 
 Stop the DEV trial on publication failures, missing required credits, unsupported
-licenses, reuse outside the documented emergency tiers, or generation before
-confirmed exhaustion of strict, emergency and published stock. The
+licenses, reuse during cooldown, reuploaded duplicates or generation before
+confirmed exhaustion of strict, library and emergency stock. The
 DEV rollback is `IMAGE_SEARCH_ENGINE=v1` followed by a process restart; retain
 the persistent image-usage history. Do not tune thresholds, reuse windows or
 queries to conceal a failed acceptance result.

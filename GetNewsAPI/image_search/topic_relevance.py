@@ -75,6 +75,22 @@ _DATA_GRAPHIC = re.compile(r'\b(?:market cap(?:italization)?|price targets?|\d+(
 _DISPLAY = re.compile(
     r'\b(?:screens?|screenshots?|displays?|monitors?|laptops?|(?:smart)?phones?|dashboards?|terminals?)\b', re.I,
 )
+_TRADING_UI = re.compile(
+    r'\b(?:trading|exchange)[ -](?:apps?|applications?|platforms?|websites?|interfaces?|'
+    r'screens?|dashboards?|terminals?)\b', re.I,
+)
+_PLURAL_ASSET = re.compile(
+    r'\b(?:coins|tokens|cryptocurrencies|altcoins|stablecoins|multi[ -]?coin|'
+    r'(?:digital|virtual|crypto) (?:currencies|assets)|(?:crypto(?:currency)?|coin|token) (?:symbols|logos|icons))\b',
+    re.I,
+)
+_MIXED_ASSETS = re.compile(
+    r'\b(?:various|different|diverse|other|mixed|assorted|assortment of|mix of|variety of|multi[ -]?coin)\b', re.I,
+)
+# "Other crypto" denotes other assets. "Other crypto wallets" describes the devices.
+_CRYPTO_NOUN = re.compile(
+    r'\b(?:cryptos?|crypto[ -]?currency)\s*(?:$|(?:in|at|as|for|over|under|around|including)\b)', re.I,
+)
 _QUOTES = re.compile(r'\b(?:prices?(?! (?:charts?|graphs?)\b)|quotes?|market data|exchange rates?)\b', re.I)
 _QUOTED_VALUE = re.compile(r'[$€£]\s*\d|\d\s*(?:USD[CT]?|EUR|GBP)\b|\b\d+\.\d+\b', re.I)
 _FOREGROUND_COIN = re.compile(
@@ -211,14 +227,33 @@ def conflicting_asset(expected: set[str], description: str, photo_description: s
         depicted = depicted_assets(text)
         if depicted and families.isdisjoint(asset_family(depicted)):
             return depicted
-        # A list of bare asset labels gives no evidence of foreground priority.
-        # A concrete first caption can, however, outweigh incidental keyword tags.
-        first, *tags = re.split(r'[,;|]', text)
-        if tags and _DEPICTION.search(first) and _named_assets(first):
-            text = ', '.join(tag for tag in [first, *tags] if _DEPICTION.search(tag))
+        # A competing coin in an unlabelled tag list still makes the crop uncertain.
+        # The description parser has already discarded credits and explicit SEO fields.
         if other := asset_family(_named_assets(text)) - families:
             return other
     return set()
+
+
+def ambiguous_asset_scene(expected: set[str], description: str, *, market: bool) -> bool:
+    '''Require a focused asset for collections and trading displays, independent of search tags.'''
+    if not expected:
+        return False
+    families = asset_family(expected)
+    screen = _DISPLAY.search(description)
+    for clause in _SUBJECT_BREAK.split(description):
+        display = _TRADING_UI.search(clause) or (screen and re.search(r'\bexchanges?\b', clause, re.I))
+        collection = _PLURAL_ASSET.search(clause)
+        # A stack of ETH coins is focused. ETH among assorted crypto is not.
+        if len(families) == 1 and (collection or _CRYPTO_NOUN.search(clause)) and _MIXED_ASSETS.search(clause):
+            return True
+        if not display and not collection:
+            continue
+        # A wallet transfer is not a trading story, even when the app mentions the right coin.
+        if display and not market:
+            return True
+        if families.isdisjoint(asset_family(_named_assets(clause))):
+            return True
+    return False
 
 
 def depicts_primary_asset(article: dict[str, Any], description: str) -> bool:

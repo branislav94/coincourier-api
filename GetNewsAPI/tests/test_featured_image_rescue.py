@@ -25,11 +25,11 @@ ARTICLE = {
 
 def stock(provider: str, asset_id: str, score: float, *, variant: str = "") -> ImageCandidate:
     if provider == "pexels":
-        source = f"https://www.pexels.com/photo/bitcoin-{asset_id}/"
+        source = f'https://www.pexels.com/photo/image-{asset_id}/'
         url = f"https://images.pexels.com/photos/{asset_id}/bitcoin{variant}.jpg"
         license_name, license_url, threshold = "pexels-license", "https://www.pexels.com/license/", 0.72
     else:
-        source = f"https://pixabay.com/photos/bitcoin-{asset_id}/"
+        source = f'https://pixabay.com/photos/image-{asset_id}/'
         url = f"https://cdn.pixabay.com/photo/2026/01/01/00/00/bitcoin-{asset_id}{variant}.jpg"
         license_name, license_url, threshold = "pixabay-content-license", "https://pixabay.com/service/license-summary/", 0.78
     return ImageCandidate(

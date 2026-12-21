@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 import sys
 import unittest
 from datetime import datetime, timezone
@@ -1183,12 +1184,13 @@ class PublishingServiceTests(unittest.TestCase):
 
     def test_stock_library_retry_keeps_original_media_key_and_local_credit(self) -> None:
         """Retry with the shared attachment and its saved credit after a failed post."""
-        repository = ServiceRepository()
+        from .test_stock_library import _row
+
+        repository = ServiceRepository({**ARTICLE, 'title': 'Bitcoin liquidity rises'})
         adapter = ServicePublisher()
         adapter.publish_result = PublicationResult(success=False, error='post failed')
-        metadata = {
-            'stock_library_reused': True, 'attribution_text': 'Photographer', 'prepared_sha256': 'a' * 64,
-        }
+        row = _row(80, stock_library_reused=True, prepared_sha256='a' * 64)
+        metadata = json.loads(row['wp_media_metadata_json'])
         image_preparer = Mock(return_value=(80, metadata))
         service = PublishingService(repository, adapter, image_preparer)
 
@@ -1199,7 +1201,12 @@ class PublishingServiceTests(unittest.TestCase):
         adapter.validate_shared_stock.side_effect = publisher.WordPressPublisher().validate_shared_stock
         adapter.publish_result = PublicationResult(success=True, external_id=101)
 
-        with patch('publishing.wordpress.stock_attachment.load_stock_attachment', return_value=b'crop') as read:
+        with (
+            patch.object(PublicationRepository, 'recent_published_stock', return_value=[]),
+            patch('publishing.wordpress.stock_library.load_image_usage', return_value=[]),
+            patch('publishing.wordpress.stock_library.load_recent_wp_image_usage', return_value=[]),
+            patch('publishing.wordpress.stock_attachment.load_stock_attachment', return_value=b'crop') as read,
+        ):
             self.assertEqual(service.publish_due(1)['succeeded'], 1)
         read.assert_called_once_with(80, metadata)
         image_preparer.assert_called_once()
@@ -1210,18 +1217,25 @@ class PublishingServiceTests(unittest.TestCase):
 
     def test_invalid_shared_stock_retry_clears_and_selects_again(self) -> None:
         '''An existing ID cannot bypass a changed credit, missing crop or invalid checksum.'''
+        from .test_stock_library import _row
+
         for digest in (None, 'bad', 'a' * 64):
             with self.subTest(digest=digest):
-                metadata = {'stock_library_reused': True, 'attribution_text': 'Photographer'}
+                metadata = json.loads(_row(80, stock_library_reused=True)['wp_media_metadata_json'])
                 if digest is not None:
                     metadata['prepared_sha256'] = digest
-                repository = ServiceRepository({**ARTICLE, 'wp_media_id': 80, 'wp_media_metadata_json': metadata})
+                repository = ServiceRepository({
+                    **ARTICLE, 'title': 'Bitcoin liquidity rises', 'wp_media_id': 80, 'wp_media_metadata_json': metadata,
+                })
                 adapter = ServicePublisher()
                 adapter.local_media_valid = True
                 adapter.recovered_media = 80
                 adapter.validate_shared_stock.side_effect = publisher.WordPressPublisher().validate_shared_stock
                 prepare = Mock(return_value=(81, {'provider': 'pexels'}))
                 with (
+                    patch.object(PublicationRepository, 'recent_published_stock', return_value=[]),
+                    patch('publishing.wordpress.stock_library.load_image_usage', return_value=[]),
+                    patch('publishing.wordpress.stock_library.load_recent_wp_image_usage', return_value=[]),
                     patch('publishing.wordpress.stock_attachment.load_stock_attachment', return_value=None) as read,
                     patch.object(repository, 'clear_media', wraps=repository.clear_media) as clear,
                 ):

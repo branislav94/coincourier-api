@@ -224,7 +224,7 @@ class VisionPublishingTests(unittest.TestCase):
             item.subject_text = 'XRP coin'
             item.canonical_source = first.canonical_source
         second = rescue_fixtures.stock('pexels', '707', 0.65)
-        second.subject_text = 'Cryptocurrency coins'
+        second.subject_text = 'Cryptocurrency coin'
         with self.assertLogs(level='INFO') as logs:
             metadata, http, wp, generation, downloads, events = self.publish_fixture(
                 [(first, 'green'), (alternate, 'red'), (rescue_alias, 'yellow'), (second, 'orange')],

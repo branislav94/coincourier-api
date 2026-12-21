@@ -82,7 +82,8 @@ class StockEditorialPrecisionTests(unittest.TestCase):
             ('Ethereum holdings', 'ETH, BTC, cryptocurrency', 'relevance_no_subject_match'),
             ('Bitcoin custody', 'Gold Bitcoin and Ethereum coins', 'relevance_no_subject_match'),
             ('Ethereum holdings', 'ethereum, eth, cryptocurrency', 'direct'),
-            ('Ethereum holdings', 'Ethereum coin, bitcoin, cryptocurrency', 'direct'),
+            ('Ethereum holdings', 'Ethereum coin, bitcoin, cryptocurrency', 'relevance_no_subject_match'),
+            ('Ethereum holdings', 'Ethereum coin, ETH, cryptocurrency', 'direct'),
             ('Ethereum vs Bitcoin', 'Ethereum and Bitcoin coins', 'direct'),
             ('Ethereum holdings', 'Ethereum coin. Photo by Bitcoin', 'direct'),
         ):
