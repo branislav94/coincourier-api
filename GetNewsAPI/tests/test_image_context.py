@@ -212,7 +212,8 @@ class ImageContextSelectionTests(unittest.TestCase):
                 self.assertEqual(strict.rescue_context.entries, [])
                 self.assertIsNone(rescue_images(strict).candidate)
 
-    def test_rescue_independently_rechecks_context_in_every_tier(self):
+    def test_rescue_rechecks_fresh_context_and_keeps_history_blocks(self) -> None:
+        '''A late description change must not revive a history-blocked delivery.'''
         for tier in range(5):
             with self.subTest(tier=tier), patch("image_search.selection.score_candidate", side_effect=lambda item, _article: item):
                 item = candidate("Solana blockchain", score=.6 if tier in {1, 3} else .99)
@@ -227,7 +228,11 @@ class ImageContextSelectionTests(unittest.TestCase):
                 before = len(loader.calls)
                 result = rescue_images(strict, post_download_validator=validator)
                 self.assertIsNone(result.candidate)
-                self.assertEqual(strict.rescue_context.entries[0].hard_reason, "context_mismatch")
+                expected = {
+                    0: 'context_mismatch', 1: 'context_mismatch', 2: 'local_history_identity_reuse',
+                    3: 'local_history_identity_reuse', 4: 'local_history_sha_reuse',
+                }
+                self.assertEqual(strict.rescue_context.entries[0].hard_reason, expected[tier])
                 self.assertEqual(len(loader.calls), before)
                 validator.assert_not_called()
 

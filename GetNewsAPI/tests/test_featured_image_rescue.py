@@ -245,36 +245,41 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertEqual(route.loader.calls, [(failed.provider, failed.usable_url), (unattempted.provider, unattempted.usable_url)])
         route.generate.assert_not_called()
 
-    def test_all_tiers_zero_through_four_fail_without_buying_images_to_fix_metadata(self) -> None:
-        '''An interrupted search and failed media writes are not stock exhaustion.'''
-        tier_zero = stock("pexels", "321", 0.97)
-        tier_one = stock("pexels", "322", 0.71)
-        tier_two = stock("pexels", "323", 0.96)
-        tier_three = stock("pexels", "324", 0.70)
-        tier_four = stock("pexels", "325", 0.99)
-        tier_order = [tier_zero, tier_one, tier_two, tier_three, tier_four]
-        content_sha = hashlib.sha256(tier_four.asset_key.encode()).hexdigest()
-        local_usage = [{"asset_key": tier_two.asset_key}, {"asset_key": tier_three.asset_key}, {"content_sha256": content_sha}]
-        failures = [media.MediaMetadataError("metadata_update_failed") for _ in tier_order]
-        with self.route([FixtureProvider("pexels", list(reversed(tier_order)))], strict_limit=1, require=True,
+    def test_metadata_failure_never_permits_reupload_or_generation_for_partial_search(self) -> None:
+        '''Only fresh stock reaches WordPress even if metadata updates fail on both available photos.'''
+        tier_zero = stock('pexels', '321', 0.97)
+        tier_one = stock('pexels', '322', 0.71)
+        recent_high = stock('pexels', '323', 0.96)
+        recent_low = stock('pexels', '324', 0.70)
+        duplicate = stock('pexels', '325', 0.99)
+        items = [duplicate, recent_low, recent_high, tier_one, tier_zero]
+        content_sha = hashlib.sha256(duplicate.asset_key.encode()).hexdigest()
+        local_usage = [
+            {'asset_key': recent_high.asset_key}, {'asset_key': recent_low.asset_key}, {'content_sha256': content_sha},
+        ]
+        failures = [media.MediaMetadataError('metadata_update_failed') for _ in range(2)]
+        with self.route([FixtureProvider('pexels', items)], strict_limit=1, require=True,
                         local_usage=local_usage, metadata_outcomes=[*failures, True],
-                        generation_results={"openai": self.generated("openai")}) as route:
+                        generation_results={'openai': self.generated('openai')}) as route:
             media_id, metadata = self.upload()
         self.assertIsNone(media_id)
-        self.assertEqual([call.args[0] for call in route.cover.call_args_list], [item.asset_key.encode() for item in tier_order])
-        self.assertEqual([item.metadata["emergency_rescue_tier"] for item in tier_order], [0, 1, 2, 3, 4])
-        self.assertEqual(tier_zero.metadata["emergency_original_rejection_reason"], "strict_unattempted")
-        self.assertEqual(route.results[0].rescue_context.strict_attempted_transports, {(tier_four.provider, tier_four.usable_url)})
+        self.assertEqual([call.args[0] for call in route.cover.call_args_list],
+                         [item.asset_key.encode() for item in (tier_zero, tier_one)])
+        self.assertEqual([item.metadata['emergency_rescue_tier'] for item in (tier_zero, tier_one)], [0, 1])
+        self.assertEqual(tier_zero.metadata['emergency_original_rejection_reason'], 'strict_unattempted')
+        self.assertEqual(route.results[0].rescue_context.strict_attempted_transports,
+                         {(duplicate.provider, duplicate.usable_url)})
         self.assertFalse(route.results[0].generation_allowed)
-        self.assertEqual(route.loader.calls, [(tier_four.provider, tier_four.usable_url), *[(item.provider, item.usable_url) for item in tier_order[:4]]])
-        self.assertEqual(metadata["emergency_download_attempts"], 4)
-        self.assertTrue(metadata["emergency_completed"])
-        self.assertFalse(metadata["emergency_selected"])
+        self.assertEqual(route.loader.calls, [(item.provider, item.usable_url) for item in (duplicate, tier_zero, tier_one)])
+        self.assertEqual(metadata['emergency_download_attempts'], 2)
+        self.assertTrue(metadata['emergency_completed'])
+        self.assertFalse(metadata['emergency_selected'])
         self.assertFalse(metadata['final_generation_rescue_allowed'])
         self.assertEqual(metadata['generation_blocked_reason'], 'stock_search_limit')
         self.assertTrue(metadata['final_image_failure'])
         route.generate.assert_not_called()
-        self.assertEqual(route.metadata.call_count, 5)
+        self.assertEqual(route.upload.call_count, 2)
+        self.assertEqual(route.metadata.call_count, 2)
 
     def test_strict_attribution_failure_tries_next_strict_candidate(self) -> None:
         first, second = stock("pexels", "121", 0.95), stock("pexels", "122", 0.90)

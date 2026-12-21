@@ -739,7 +739,8 @@ class PayloadValidationTests(unittest.TestCase):
         self.assertEqual(provider.search("bitcoin"), [])
         self.assertEqual(session.calls, 1)
         self.assertEqual(session.requests[0]["method"], "GET")
-        self.assertEqual(session.requests[0]["headers"], {})
+        self.assertNotIn('Authorization', session.requests[0]['headers'])
+        self.assertEqual(session.requests[0]['headers']['Accept'], 'application/json')
         self.assertEqual(provider.last_search_stats, {"raw": 0, "normalized": 0})
 
     def test_malformed_openverse_payload_and_http_200_error_fail_without_caching(self) -> None:

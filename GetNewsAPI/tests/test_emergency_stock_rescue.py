@@ -125,44 +125,68 @@ class EmergencyStockRescueTests(unittest.TestCase):
         self.assertIs(result.candidate, fresh)
         self.assertEqual(fresh.metadata["emergency_rescue_tier"], 1)
 
-    def test_recent_above_threshold_precedes_recent_below_threshold(self):
-        above, below = candidate(asset_id="above", score=.80), candidate(asset_id="below", score=.69)
-        strict = self.search([StaticProvider("pexels", [below, above])], local=[{"asset_key": item.asset_key} for item in (above, below)])
-        result = rescue_images(strict)
-        self.assertIs(result.candidate, above)
-        self.assertEqual(above.metadata["emergency_rescue_tier"], 2)
+    def test_recent_local_and_wordpress_history_exclude_every_alias_before_download(self) -> None:
+        '''No score or alternate delivery overrides recent use, even when there is no fresh stock.'''
+        for history in ('local', 'wp'):
+            with self.subTest(history=history):
+                above = candidate(asset_id='above', score=.80)
+                below = candidate(asset_id='below', score=.69, canonical=above.asset_key)
+                loader = StaticDownloader()
+                validator = Mock(return_value=True)
+                local = [{'asset_key': below.asset_key}] if history == 'local' else []
+                wp = [{'post_excerpt': below.source_page_url}] if history == 'wp' else []
+                reason = 'local_history_identity_reuse' if local else 'wordpress_history_reuse'
+                strict = self.search(
+                    [StaticProvider('pexels', [below, above])], downloader=loader,
+                    local=local, wp=wp, validator=validator,
+                )
+                self.assertIsNone(strict.candidate)
+                result = rescue_images(strict, post_download_validator=validator)
+                self.assertIsNone(result.candidate)
+                self.assertEqual([entry.hard_reason for entry in strict.rescue_context.entries], [reason, reason])
+                self.assertEqual(result.emergency_summary['emergency_attempts'], 0)
+                self.assertEqual(loader.calls, [])
+                validator.assert_not_called()
 
-    def test_recent_below_threshold_precedes_content_history_last_tier(self):
-        recent = candidate(asset_id="recent-below", score=.69)
-        content = candidate(asset_id="hash-reused", score=.99)
-        downloaded = image(b"reused bytes")
+    def test_recent_identity_and_content_cannot_rescue_each_other(self) -> None:
+        '''A recent identity stays excluded after a high-scoring duplicate fails the hash check.'''
+        recent = candidate(asset_id='recent-below', score=.69)
+        content = candidate(asset_id='hash-reused', score=.99)
+        downloaded = image(b'reused bytes')
         loader = StaticDownloader({content.usable_url: downloaded})
-        strict = self.search([StaticProvider("pexels", [recent, content])], downloader=loader, local=[
-            {"asset_key": recent.asset_key}, {"content_sha256": downloaded.content_sha256},
+        strict = self.search([StaticProvider('pexels', [recent, content])], downloader=loader, local=[
+            {'asset_key': recent.asset_key}, {'content_sha256': downloaded.content_sha256},
         ])
         result = rescue_images(strict)
-        self.assertIs(result.candidate, recent)
-        self.assertEqual(recent.metadata["emergency_rescue_tier"], 3)
-        entry = next(entry for entry in strict.rescue_context.entries if entry.candidate is content)
-        self.assertIn("local_history_sha_reuse", entry.soft_reasons)
+        self.assertIsNone(result.candidate)
+        self.assertEqual(loader.calls, [('pexels', content.usable_url)])
+        self.assertEqual(result.emergency_summary['emergency_download_attempts'], 0)
+        self.assertCountEqual(
+            [entry.hard_reason for entry in strict.rescue_context.entries],
+            ['local_history_identity_reuse', 'local_history_sha_reuse'],
+        )
 
-    def test_sha_and_dhash_last_tier_reuses_validated_strict_bytes_without_new_download(self):
-        for reason in ("local_history_sha_reuse", "local_history_dhash_reuse"):
+    def test_sha_and_near_dhash_exclude_strict_bytes_from_rescue(self) -> None:
+        '''Discard exact content and near-identical encodings without retrying the same file.'''
+        downloaded = image(dhash='0123456789abcdef')
+        for reason, history in (
+            ('local_history_sha_reuse', {'content_sha256': downloaded.content_sha256}),
+            ('local_history_dhash_reuse', {'perceptual_hash': '0123456789abcdee'}),
+        ):
             with self.subTest(reason=reason):
                 item = candidate(score=.95)
-                downloaded = image(dhash="0123456789abcdef")
-                history = {"content_sha256": downloaded.content_sha256} if reason.endswith("sha_reuse") else {"perceptual_hash": "0123456789abcdee"}
                 loader = StaticDownloader({item.usable_url: downloaded})
-                strict = self.search([StaticProvider("pexels", [item])], downloader=loader, local=[history])
+                strict = self.search([StaticProvider('pexels', [item])], downloader=loader, local=[history])
                 self.assertIsNone(strict.candidate)
                 callback = Mock(return_value=True)
                 result = rescue_images(strict, post_download_validator=callback)
-                self.assertIs(result.candidate, item)
+                self.assertIsNone(result.candidate)
                 self.assertEqual(len(loader.calls), 1)
-                self.assertEqual(result.emergency_summary["emergency_download_attempts"], 0)
-                self.assertEqual(result.emergency_summary["emergency_attempts"], 1)
-                self.assertEqual(item.metadata["emergency_rescue_tier"], 4)
-                callback.assert_called_once_with(item, downloaded)
+                self.assertEqual(result.emergency_summary['emergency_download_attempts'], 0)
+                self.assertEqual(result.emergency_summary['emergency_attempts'], 0)
+                self.assertEqual(strict.rescue_context.entries[0].hard_reason, reason)
+                self.assertIsNone(strict.rescue_context.entries[0].downloaded)
+                callback.assert_not_called()
 
     def test_score_ranks_before_provider_then_provider_precedence_breaks_ties(self):
         for pixabay_score, expected in ((.70, "pixabay"), (.60, "pexels")):
@@ -206,18 +230,21 @@ class EmergencyStockRescueTests(unittest.TestCase):
             strict = self.search([StaticProvider(item.provider, [item])])
             self.assertEqual(strict.rescue_context.entries, [])
 
-    def test_content_history_evidence_propagates_from_hard_excluded_group_member(self):
-        excluded = candidate(asset_id="overlong", score=.99, canonical="shared-asset")
-        excluded.attribution_text = "a" * (MAX_REQUIRED_ATTRIBUTION_CHARS + 1)
-        alternate = candidate(asset_id="alternate", score=.65, canonical="shared-asset")
-        downloaded = image(b"known reused source")
-        strict = self.search([StaticProvider("pexels", [excluded, alternate])],
-                             downloader=StaticDownloader({excluded.usable_url: downloaded}),
-                             local=[{"content_sha256": downloaded.content_sha256}])
+    def test_content_history_evidence_propagates_from_hard_excluded_group_member(self) -> None:
+        '''A delivery without safe attribution can still identify duplicate content in another delivery.'''
+        excluded = candidate(asset_id='overlong', score=.99, canonical='shared-asset')
+        excluded.attribution_text = 'a' * (MAX_REQUIRED_ATTRIBUTION_CHARS + 1)
+        alternate = candidate(asset_id='alternate', score=.65, canonical='shared-asset')
+        downloaded = image(b'known reused source')
+        loader = StaticDownloader({excluded.usable_url: downloaded})
+        strict = self.search([StaticProvider('pexels', [excluded, alternate])], downloader=loader,
+                             local=[{'content_sha256': downloaded.content_sha256}])
         self.assertEqual(len(strict.rescue_context.entries), 1)
         entry = strict.rescue_context.entries[0]
         self.assertIs(entry.candidate, alternate)
-        self.assertIn("local_history_sha_reuse", entry.soft_reasons)
+        self.assertEqual(entry.hard_reason, 'local_history_sha_reuse')
+        self.assertIsNone(rescue_images(strict).candidate)
+        self.assertEqual(loader.calls, [('pexels', excluded.usable_url)])
 
     def test_incomplete_by_attribution_and_mismatched_license_url_remain_hard(self):
         for field, value in (("metadata", {"attribution_complete": False}), ("creator_name", "unknown"), ("license_url", "https://example.org/license")):
@@ -265,56 +292,71 @@ class EmergencyStockRescueTests(unittest.TestCase):
         direct_entry = next(entry for entry in strict.rescue_context.entries if entry.candidate is direct)
         self.assertEqual(direct_entry.hard_reason, "download_failed")
 
-    def test_newly_discovered_sha_reuse_is_deferred_behind_fresh_below_candidate(self):
-        reused, fresh = candidate(asset_id="newly-reused", score=.69), candidate(asset_id="fresh", score=.68)
-        reused_image = image(b"recent actual content")
+    def test_newly_discovered_sha_reuse_is_rejected_before_fresh_below_candidate(self) -> None:
+        '''Charge one download per candidate and only send the fresh photo to validation.'''
+        reused, fresh = candidate(asset_id='newly-reused', score=.69), candidate(asset_id='fresh', score=.68)
+        reused_image = image(b'recent actual content')
         loader = StaticDownloader({reused.usable_url: reused_image})
-        strict = self.search([StaticProvider("pexels", [reused, fresh])], downloader=loader, local=[{"content_sha256": reused_image.content_sha256}])
-        validated = []
-        result = rescue_images(strict, post_download_validator=lambda item, _image: validated.append(item.asset_id) or True)
+        strict = self.search([StaticProvider('pexels', [reused, fresh])], downloader=loader,
+                             local=[{'content_sha256': reused_image.content_sha256}])
+        validator = Mock(return_value=True)
+        result = rescue_images(strict, post_download_validator=validator)
         self.assertIs(result.candidate, fresh)
-        self.assertEqual(validated, ["fresh"])
-        self.assertEqual(result.emergency_summary["emergency_download_attempts"], 2)
+        validator.assert_called_once_with(fresh, result.downloaded)
+        self.assertEqual(result.emergency_summary['emergency_download_attempts'], 2)
         entry = next(entry for entry in strict.rescue_context.entries if entry.candidate is reused)
-        self.assertIn("local_history_sha_reuse", entry.soft_reasons)
-        self.assertIs(entry.downloaded, reused_image)
+        self.assertEqual(entry.hard_reason, 'local_history_sha_reuse')
+        self.assertIsNone(entry.downloaded)
 
-    def test_newly_discovered_content_reuse_can_eventually_use_cached_tier_four(self):
-        for history_field in ("content_sha256", "perceptual_hash"):
-            with self.subTest(history_field=history_field):
-                item, downloaded = candidate(), image(b"one reused image")
+    def test_newly_discovered_content_reuse_excludes_group_without_retry(self) -> None:
+        '''A duplicate found during rescue also blocks the alternate URL linked by a provider alias.'''
+        for field, reason in (
+            ('content_sha256', 'local_history_sha_reuse'),
+            ('perceptual_hash', 'local_history_dhash_reuse'),
+        ):
+            with self.subTest(field=field):
+                item = candidate()
+                alias = candidate(asset_id='alias', score=.6, canonical=item.asset_key)
+                downloaded = image(b'one reused image')
                 loader = StaticDownloader({item.usable_url: downloaded})
-                strict = self.search([StaticProvider("pexels", [item])], downloader=loader, local=[{history_field: getattr(downloaded, history_field)}])
+                strict = self.search([StaticProvider('pexels', [item, alias])], downloader=loader,
+                                     local=[{field: getattr(downloaded, field)}])
                 validator = Mock(return_value=True)
                 result = rescue_images(strict, post_download_validator=validator)
-                self.assertIs(result.candidate, item)
-                self.assertEqual(item.metadata["emergency_rescue_tier"], 4)
-                self.assertEqual(len(loader.calls), 1)
-                self.assertEqual(result.emergency_summary["emergency_download_attempts"], 1)
-                validator.assert_called_once_with(item, downloaded)
+                self.assertIsNone(result.candidate)
+                self.assertEqual([entry.hard_reason for entry in strict.rescue_context.entries], [reason, reason])
+                self.assertEqual(loader.calls, [('pexels', item.usable_url)])
+                self.assertEqual(result.emergency_summary['emergency_download_attempts'], 1)
+                validator.assert_not_called()
 
-    def test_budget_ends_before_deferred_content_can_displace_untried_fresh_candidate(self):
-        reused, fresh = candidate(asset_id="used", score=.69), candidate(asset_id="fresh", score=.68)
-        reused_image = image(b"recent content")
+    def test_budget_ends_with_an_untried_fresh_candidate_after_a_duplicate(self) -> None:
+        '''Reaching the limit cannot prove that all fresh stock was exhausted.'''
+        reused, fresh = candidate(asset_id='used', score=.69), candidate(asset_id='fresh', score=.68)
+        reused_image = image(b'recent content')
         loader = StaticDownloader({reused.usable_url: reused_image})
-        strict = self.search([StaticProvider("pexels", [reused, fresh])], downloader=loader, local=[{"content_sha256": reused_image.content_sha256}])
+        strict = self.search([StaticProvider('pexels', [reused, fresh])], downloader=loader,
+                             local=[{'content_sha256': reused_image.content_sha256}])
         validator = Mock(return_value=True)
         result = rescue_images(strict, post_download_validator=validator, limit=1)
         self.assertIsNone(result.candidate)
-        self.assertEqual(len(loader.calls), 1)
-        self.assertTrue(result.emergency_summary["emergency_completed"])
+        self.assertEqual(loader.calls, [('pexels', reused.usable_url)])
+        self.assertTrue(result.emergency_summary['emergency_completed'])
+        self.assertFalse(result.emergency_summary['emergency_exhausted'])
         validator.assert_not_called()
 
-    def test_sole_newly_discovered_content_reuse_can_finish_at_limit_one(self):
-        item, downloaded = candidate(), image(b"only recently used candidate")
+    def test_sole_newly_discovered_duplicate_is_excluded_at_limit_one(self) -> None:
+        '''A single duplicate consumes one attempt without leaving any fresh deliveries.'''
+        item, downloaded = candidate(), image(b'only recently used candidate')
         loader = StaticDownloader({item.usable_url: downloaded})
-        strict = self.search([StaticProvider("pexels", [item])], downloader=loader, local=[{"content_sha256": downloaded.content_sha256}])
+        strict = self.search([StaticProvider('pexels', [item])], downloader=loader,
+                             local=[{'content_sha256': downloaded.content_sha256}])
         result = rescue_images(strict, limit=1)
-        self.assertIs(result.candidate, item)
-        self.assertEqual(result.emergency_summary["emergency_attempts"], 1)
-        self.assertEqual(result.emergency_summary["emergency_download_attempts"], 1)
-        self.assertIn("local_history_sha_reuse", result.emergency_summary["emergency_original_rejection_reason"])
-        self.assertEqual(item.metadata["emergency_rescue_tier"], 4)
+        self.assertIsNone(result.candidate)
+        self.assertEqual(result.emergency_summary['emergency_attempts'], 1)
+        self.assertEqual(result.emergency_summary['emergency_download_attempts'], 1)
+        self.assertEqual(strict.rescue_context.entries[0].hard_reason, 'local_history_sha_reuse')
+        self.assertTrue(result.emergency_summary['emergency_exhausted'])
+        self.assertFalse(result.emergency_summary['emergency_selected'])
 
     def test_rescue_download_and_conversion_failures_continue_with_separate_budget(self):
         items = [candidate(asset_id=str(index), score=.69-index*.01) for index in range(4)]
@@ -538,28 +580,27 @@ class EmergencyStockRescueTests(unittest.TestCase):
                 strict = self.search([StaticProvider("pexels", list(reversed(items)) if reverse else items)], budget=0)
                 self.assertEqual(rescue_images(strict).candidate.asset_id, "a")
 
-    def test_tiers_zero_through_four_are_validated_in_order(self):
-        zero = candidate(asset_id="zero", score=.80)
-        one = candidate(asset_id="one", score=.69)
-        two = candidate(asset_id="two", score=.95)
-        three = candidate(asset_id="three", score=.68)
-        four = candidate(asset_id="four", score=.99)
-        content = image(b"recent content for final tier")
-        loader = StaticDownloader({four.usable_url: content})
-        strict = self.search([StaticProvider("pexels", [four, three, two, one, zero])], downloader=loader, budget=0,
-                             local=[{"asset_key": two.asset_key}, {"asset_key": three.asset_key}, {"content_sha256": content.content_sha256}])
-        validated = []
-
-        def validate(item, _downloaded):
-            validated.append((item.asset_id, item.metadata["emergency_rescue_tier"]))
-            if item is zero:
-                self.assertEqual(item.metadata["original_rejection"], "strict_unattempted")
-            return item is four
-
+    def test_only_fresh_candidates_are_validated_in_tier_order(self) -> None:
+        '''Rank fresh candidates normally while excluding previously used identities and content.'''
+        zero = candidate(asset_id='zero', score=.80)
+        one = candidate(asset_id='one', score=.69)
+        above = candidate(asset_id='above', score=.95)
+        below = candidate(asset_id='below', score=.68)
+        duplicate = candidate(asset_id='duplicate', score=.99)
+        content = image(b'recent content')
+        loader = StaticDownloader({duplicate.usable_url: content})
+        strict = self.search(
+            [StaticProvider('pexels', [duplicate, below, above, one, zero])], downloader=loader, budget=0,
+            local=[{'asset_key': above.asset_key}, {'asset_key': below.asset_key},
+                   {'content_sha256': content.content_sha256}],
+        )
+        validate = Mock(return_value=False)
         result = rescue_images(strict, post_download_validator=validate)
-        self.assertIs(result.candidate, four)
-        self.assertEqual(validated, [("zero", 0), ("one", 1), ("two", 2), ("three", 3), ("four", 4)])
-        self.assertEqual(loader.calls.count((four.provider, four.usable_url)), 1)
+        self.assertIsNone(result.candidate)
+        self.assertEqual([call.args[0] for call in validate.call_args_list], [zero, one])
+        self.assertEqual([item.metadata['emergency_rescue_tier'] for item in (zero, one)], [0, 1])
+        self.assertEqual(zero.metadata['original_rejection'], 'strict_unattempted')
+        self.assertEqual(loader.calls, [(item.provider, item.usable_url) for item in (duplicate, zero, one)])
 
     def test_explicitly_attempted_strict_candidate_cannot_return_as_tier_zero(self):
         item = candidate(score=.99)

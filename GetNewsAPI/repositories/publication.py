@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, Callable, Collection, Mapping
 
 import mysql.connector
@@ -31,24 +32,36 @@ class PublicationRepository:
     def __init__(self, connect: Callable[[], Any] | None = None) -> None:
         self._connect = connect or (lambda: mysql.connector.connect(**DB_CONFIG))
 
-    def recent_published_stock(self, *, limit: int = 400) -> list[dict[str, Any]]:
+    def recent_published_stock(
+        self, *, limit: int = 400, recent_since: datetime | None = None,
+    ) -> list[dict[str, Any]]:
         '''Return recent published media pointers and their original metadata for stock validation.'''
         if type(limit) is not int:
             raise ValueError('published stock history limit must be an integer')
         if limit <= 0:
             return []
         with closing(self._connect()) as conn, closing(conn.cursor(dictionary=True)) as cursor:
-            cursor.execute(
-                '''
-                SELECT wp_media_id, wp_post_id, wp_post_url, wp_media_metadata_json
+            select = '''
+                SELECT wp_media_id, wp_post_id, wp_post_url, wp_media_metadata_json,
+                       COALESCE(published_at, wp_post_created_at, insertDate) AS stock_used_at
                 FROM rich_crpytonews
                 WHERE published = 1 AND wp_post_id > 0 AND wp_media_id > 0
-                ORDER BY COALESCE(published_at, wp_post_created_at, insertDate) DESC, id DESC
-                LIMIT %s
-                ''',
-                (min(limit, 400),),
+            '''
+            order = ' ORDER BY stock_used_at DESC, id DESC'
+            limited = order + ' LIMIT %s'
+            if recent_since is None:
+                cursor.execute(select + limited, (min(limit, 400),))
+                return cursor.fetchall()
+
+            # The cooldown can span more than 400 posts. Keep a separate bounded
+            # page for older stock and never mistake a truncated cooldown for a miss.
+            used_at = 'COALESCE(published_at, wp_post_created_at, insertDate)'
+            cursor.execute(
+                select + f' AND ({used_at} >= %s OR {used_at} IS NULL)' + order, (recent_since,),
             )
-            return cursor.fetchall()
+            recent = cursor.fetchall()
+            cursor.execute(select + f' AND {used_at} < %s' + limited, (recent_since, min(limit, 400)))
+            return recent + cursor.fetchall()
 
     def claim_next(
         self,

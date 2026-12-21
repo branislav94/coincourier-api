@@ -23,8 +23,11 @@ _CRYPTO = re.compile(
 # These names can denote a place, an agency or a natural event.
 _QUALIFIED_PROJECT = re.compile(r'\b(?:Solana|SOL|Cardano|ADA|Avalanche|AVAX|Polkadot|DOT|Ether)\b')
 _PROJECT_NAMES = {'sol': 'solana', 'ada': 'cardano', 'avax': 'avalanche', 'dot': 'polkadot', 'ether': 'ethereum'}
+_TOKENIZED_EQUITY = re.compile(
+    r'\b(?:tokeni[sz]ed|on[ -]?chain)[ -](?:equit(?:y|ies)|stocks?|shares?)\b', re.I,
+)
 _ASSET_CONTEXT = re.compile(
-    r'\b(?:tokens?|validators?|staking|airdrops?|mint(?:s|ing)?|mainnet|prices?|'
+    r'\b(?:tokens?|tokeni[sz]ed|on[ -]?chain|validators?|staking|airdrops?|mint(?:s|ing)?|mainnet|prices?|'
     r'network upgrade|liquidations?|selloffs?|traders?|trad(?:es?|ing)|rall(?:y|ies)|'
     r'post[ -]quantum|falcon[ -]512|signatures?|treasury|holdings?|etfs?|inflows?|outflows?)\b|\$\d', re.I,
 )
@@ -69,6 +72,11 @@ _TRADING_PAIR = re.compile(
     r'\b([A-Z0-9]{2,10}?)(?:\s*[/_-]\s*(?:BTC|ETH|USD[TC]?|EUR|GBP)|USD[TC]?)\b', re.I,
 )
 _DATA_GRAPHIC = re.compile(r'\b(?:market cap(?:italization)?|price targets?|\d+(?:\.\d+)?%)|\$\s*\d', re.I)
+_DISPLAY = re.compile(
+    r'\b(?:screens?|screenshots?|displays?|monitors?|laptops?|(?:smart)?phones?|dashboards?|terminals?)\b', re.I,
+)
+_QUOTES = re.compile(r'\b(?:prices?(?! (?:charts?|graphs?)\b)|quotes?|market data|exchange rates?)\b', re.I)
+_QUOTED_VALUE = re.compile(r'[$€£]\s*\d|\d\s*(?:USD[CT]?|EUR|GBP)\b|\b\d+\.\d+\b', re.I)
 _FOREGROUND_COIN = re.compile(
     r'\b(?:coins?|tokens?)\s+(?:beside|around|next to|in front of|against|on)\b', re.I,
 )
@@ -132,7 +140,15 @@ def specific_stock_topic(article: dict[str, Any]) -> str:
         return 'corporate'
     if _TECHNICAL_EVENT.search(story):
         return 'technical'
+    if _TOKENIZED_EQUITY.search(story):
+        return 'tokenized_equity'
     return ''
+
+
+def depicts_tokenized_equity(description: str) -> bool:
+    '''Require a depiction of the instrument itself, independent of trailing search tags.'''
+    caption = re.split(r'[,;|]', description, maxsplit=1)[0]
+    return bool(_TOKENIZED_EQUITY.search(caption) and _DEPICTION.search(caption))
 
 
 def _named_assets(text: str, *, article: bool = False) -> set[str]:
@@ -186,10 +202,22 @@ def depicted_assets(description: str) -> set[str]:
 
 def conflicting_asset(expected: set[str], description: str, photo_description: str = '') -> set[str]:
     '''Either provider copy or the public alt can contradict the story. Neither can erase a conflict.'''
-    if expected:
-        for text in (description, photo_description):
-            if text and (depicted := depicted_assets(text)) and asset_family(expected).isdisjoint(asset_family(depicted)):
-                return depicted
+    if not expected:
+        return set()
+    families = asset_family(expected)
+    for text in (description, photo_description):
+        if not text:
+            continue
+        depicted = depicted_assets(text)
+        if depicted and families.isdisjoint(asset_family(depicted)):
+            return depicted
+        # A list of bare asset labels gives no evidence of foreground priority.
+        # A concrete first caption can, however, outweigh incidental keyword tags.
+        first, *tags = re.split(r'[,;|]', text)
+        if tags and _DEPICTION.search(first) and _named_assets(first):
+            text = ', '.join(tag for tag in [first, *tags] if _DEPICTION.search(tag))
+        if other := asset_family(_named_assets(text)) - families:
+            return other
     return set()
 
 
@@ -208,7 +236,15 @@ def primary_market_graphic(description: str) -> bool:
 
 
 def misleading_asset_chart(article: dict[str, Any], description: str) -> bool:
-    '''Detect a different named asset on a chart, pair or directional graphic.'''
+    '''Reject unverifiable stock price readouts and charts depicting a different instrument.'''
+    # A provider caption cannot establish that a photographed quote is current.
+    # Unpriced illustrative charts still pass through instrument checks below.
+    screen = _DISPLAY.search(description)
+    quotes = _QUOTES.search(description)
+    if (screen and quotes) or (
+        _QUOTED_VALUE.search(description) and (quotes or screen or _ASSET_CHART.search(description))
+    ):
+        return True
     pairs = list(_TRADING_PAIR.finditer(description))
     if not pairs and not _ASSET_CHART.search(description):
         return False

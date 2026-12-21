@@ -13,7 +13,7 @@ from GetNewsAPI.tests.test_emergency_stock_rescue import StaticDownloader, Stati
 
 
 class DeferredCacheTests(unittest.TestCase):
-    '''Keep fresh discovery bounded while finishing deferred stock validation.'''
+    '''Keep stock attempts bounded and prevent previously used bytes from resurfacing.'''
 
     def stock(self, name: str, score: float) -> ImageCandidate:
         '''Build a described, below-threshold candidate for a crypto story.'''
@@ -32,41 +32,57 @@ class DeferredCacheTests(unittest.TestCase):
                 recent_wp_usage=[],
             )
 
-    def test_ten_charged_attempts_finish_a_relevant_cached_photo_without_an_eleventh_download(self) -> None:
-        '''Reproduce the observed mix of history deferrals and download failures.'''
+    def test_ten_attempts_exclude_recent_stock_without_an_eleventh_download(self) -> None:
+        '''Eight duplicate photos and two failed downloads leave untried options and no usable crop.'''
         items = [self.stock(str(i), .70 - i / 100) for i in range(12)]
         cached = [image(item.asset_key.encode()) for item in items[:8]]
         loader = StaticDownloader({item.usable_url: ImageDownloadError('http_429') for item in items[8:10]})
         strict = self.search(items, loader, cached)
-        validator = Mock(side_effect=[RescueValidationResult(False, 'attribution_persistence_failed'), True])
+        validator = Mock(return_value=True)
         with patch('image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True):
             result = rescue_images(strict, post_download_validator=validator, limit=10)
-        self.assertIs(result.candidate, items[1])
-        self.assertEqual(result.candidate.metadata['emergency_rescue_tier'], 4)
+        self.assertIsNone(result.candidate)
         self.assertEqual(loader.calls, [(item.provider, item.usable_url) for item in items[:10]])
         self.assertEqual(result.emergency_summary['emergency_attempts'], 10)
         self.assertEqual(result.emergency_summary['emergency_download_attempts'], 10)
-        self.assertEqual(result.emergency_summary['emergency_cached_finishes'], 2)
-        self.assertEqual([call.args[0] for call in validator.call_args_list], items[:2])
-        self.assertEqual(result.rescue_context.failed_transports[('pexels', items[0].usable_url)],
-                         'attribution_persistence_failed')
+        self.assertEqual(result.emergency_summary['emergency_cached_finishes'], 0)
+        self.assertFalse(result.emergency_summary['emergency_exhausted'])
+        for entry in result.rescue_context.entries[:8]:
+            self.assertEqual(entry.hard_reason, 'local_history_sha_reuse')
+            self.assertIsNone(entry.downloaded)
+        validator.assert_not_called()
 
-    def test_failed_cached_validation_is_never_retried(self) -> None:
-        '''Repeated rescue cannot retry rejected content or spend another download.'''
-        first, other = self.stock('recent', .65), self.stock('untried', .64)
+    def test_attribution_failure_advances_only_to_another_fresh_candidate(self) -> None:
+        '''A failed metadata write never makes cached duplicates eligible to fill the gap.'''
+        items = [self.stock(str(i), .70 - i / 100) for i in range(3)]
+        loader = StaticDownloader()
+        strict = self.search(items, loader, [image(items[0].asset_key.encode())])
+        validator = Mock(side_effect=[RescueValidationResult(False, 'attribution_persistence_failed'), True])
+        result = rescue_images(strict, post_download_validator=validator, limit=3)
+        self.assertIs(result.candidate, items[2])
+        self.assertEqual([call.args[0] for call in validator.call_args_list], items[1:])
+        self.assertEqual(result.rescue_context.failed_transports[('pexels', items[1].usable_url)],
+                         'attribution_persistence_failed')
+        self.assertEqual(result.emergency_summary['emergency_cached_finishes'], 0)
+
+    def test_failed_validation_and_recent_content_are_never_retried(self) -> None:
+        '''Repeated rescue cannot retry a duplicate, a rejected image or an over-budget delivery.'''
+        first, second, other = self.stock('recent', .65), self.stock('reject', .64), self.stock('untried', .63)
         downloaded = image(first.asset_key.encode())
         loader = StaticDownloader()
-        strict = self.search([first, other], loader, [downloaded])
+        strict = self.search([first, second, other], loader, [downloaded])
         validator = Mock(return_value=RescueValidationResult(False, 'vision_context_mismatch'))
-        result = rescue_images(strict, post_download_validator=validator, limit=1)
-        again = rescue_images(result, post_download_validator=validator, limit=1)
+        result = rescue_images(strict, post_download_validator=validator, limit=2)
+        again = rescue_images(result, post_download_validator=validator, limit=2)
         self.assertIsNone(again.candidate)
-        self.assertEqual(again.emergency_summary['emergency_cached_finishes'], 1)
-        self.assertEqual(loader.calls, [('pexels', first.usable_url)])
+        self.assertEqual(again.emergency_summary['emergency_cached_finishes'], 0)
+        self.assertFalse(again.emergency_summary['emergency_exhausted'])
+        self.assertEqual(loader.calls, [('pexels', first.usable_url), ('pexels', second.usable_url)])
         validator.assert_called_once()
+        self.assertIs(validator.call_args.args[0], second)
 
-    def test_publisher_uses_checked_cached_stock_before_paid_generation(self) -> None:
-        '''Exercise crop, media upload and attribution through the publisher's rescue callback.'''
+    def test_publisher_never_uploads_a_cached_duplicate_after_limit(self) -> None:
+        '''An untried fresh photo blocks paid fallback even after the allowed downloads were spent.'''
         items = [publishing.stock('pexels', str(i), .70 - i / 100) for i in range(2)]
         for item in items:
             item.subject_text = 'A gold Bitcoin coin'
@@ -78,17 +94,18 @@ class DeferredCacheTests(unittest.TestCase):
                           rescue_limit=1, require=True) as route,
         ):
             media_id, metadata = fixture.upload()
-        self.assertEqual(media_id, 701)
-        self.assertEqual(metadata['asset_key'], items[0].asset_key)
-        self.assertEqual(metadata['emergency_cached_finishes'], 1)
+        self.assertIsNone(media_id)
+        self.assertEqual(metadata['generation_blocked_reason'], 'stock_rescue_incomplete')
+        self.assertTrue(metadata['final_image_failure'])
+        self.assertEqual(metadata['emergency_cached_finishes'], 0)
         self.assertEqual(route.loader.calls, [('pexels', items[0].usable_url)])
-        route.cover.assert_called_once()
-        route.upload.assert_called_once()
-        route.metadata.assert_called_once()
+        route.cover.assert_not_called()
+        route.upload.assert_not_called()
+        route.metadata.assert_not_called()
         route.generate.assert_not_called()
 
-    def test_cached_finish_requires_subject_evidence_even_when_ordinary_rescue_is_permissive(self) -> None:
-        '''Do not turn an unrelated, already downloaded image into an acceptable fallback.'''
+    def test_permissive_subject_settings_cannot_resurrect_a_duplicate(self) -> None:
+        '''An unrelated cached photo stays excluded even if topic checks are disabled.'''
         bird, other = self.stock('bird', .65), self.stock('untried', .64)
         bird.subject_text = 'Curlew standing on a fence'
         loader = StaticDownloader()

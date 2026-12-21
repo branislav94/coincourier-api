@@ -9,13 +9,16 @@ from .models import ImageCandidate
 from .queries import ETH_ZURICH, MARKET_TERMS
 from .subject import depicts_wild_bird, subject_article_headline, subject_article_lead
 from .topic_relevance import (
-    conflicting_asset, crypto_image_match, crypto_story, depicted_assets, depicts_primary_asset, descriptive_text,
-    misleading_asset_chart, primary_market_graphic, primary_story_assets, specific_stock_topic,
+    conflicting_asset, crypto_image_match, crypto_story, depicted_assets, depicts_primary_asset, depicts_tokenized_equity,
+    descriptive_text, misleading_asset_chart, primary_market_graphic, primary_story_assets, specific_stock_topic,
 )
 
 
 _NAME_PAIR = re.compile(r"(?=\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b)")
 _NAME_WORD = re.compile(r"\b[A-Z][A-Za-z]+\b")
+_PIXABAY_SLUG = re.compile(
+    r'https://(?:www\.)?pixabay\.com/(?:[a-z]{2}/)?photos/([a-z0-9-]{1,250})-\d+/?', re.I,
+)
 _LOCATION_MENTION = re.compile(
     r"\b(?i:in|near|outside|around|at) (?:(?i:the) )?[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+)*\b",
 )
@@ -107,8 +110,15 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
     headline, lead = subject_article_headline(article), subject_article_lead(article)
     story = f'{headline} {lead}'
     public = descriptive_text(candidate.photo_description, creator_name=candidate.creator_name)
-    if conflicting_asset(primary_story_assets(article), description, public):
+    expected = primary_story_assets(article)
+    if conflicting_asset(expected, description, public):
         return 'relevance_no_subject_match'
+    # Older Pixabay attachments sometimes retain only the first tag. A conflicting
+    # photo slug can disqualify that sparse evidence, never supply a positive match.
+    if expected and candidate.provider == 'pixabay' and re.fullmatch(r'\w+', description):
+        slug = _PIXABAY_SLUG.fullmatch(candidate.source_page_url or '')
+        if slug and conflicting_asset(expected, slug[1].replace('-', ' ')):
+            return 'relevance_no_subject_match'
 
     event = specific_stock_topic(article)
     # Check both provider copy and public alt before any direct-match shortcut.
@@ -137,6 +147,8 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
         return 'direct'
     if _shares_named_subject(ETH_ZURICH.sub(' ', f'{headline}. {lead}'), description):
         return 'direct'
+    if event == 'tokenized_equity':
+        return 'thematic' if depicts_tokenized_equity(description) else 'relevance_no_subject_match'
     generic_chart = _TRADING_CHART.search(description) and (
         set(re.findall(r'[\w]+', description.lower())) <= _GENERIC_CHART_WORDS
     )

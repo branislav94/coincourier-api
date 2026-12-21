@@ -48,8 +48,8 @@ class TaprootStockTests(unittest.TestCase):
                 self.assertFalse(crypto_story(article))
                 self.assertIsNone(build_stock_vision_rule(article))
 
-    def test_7320_reuses_relevant_stock_during_provider_outage(self) -> None:
-        '''Keep a known photo ahead of Grok while rejecting a bird and wrong ticker chart.'''
+    def test_7320_prefers_fresh_relevant_stock_during_provider_outage(self) -> None:
+        '''Block repeated uploads while retaining a fresh relevant photo during an outage.'''
         article = fixtures.identity_review_article(
             7320, HEADLINE, 'Ledger detailed a flaw affecting users of Taproot wallets.',
         )
@@ -58,15 +58,16 @@ class TaprootStockTests(unittest.TestCase):
         bird = fixtures.pexels_photo(73202, 'A wild curlew on a fence')
         for currency, match in (('Bitcoin', 'direct'), ('cryptocurrency', 'thematic')):
             with self.subTest(currency=currency):
-                coin = fixtures.pexels_photo(73203, f'A physical {currency} coin on a desk')
+                recent = fixtures.pexels_photo(73203, f'A physical {currency} coin on a desk')
+                coin = fixtures.pexels_photo(73204, f'A physical {currency} coin on a desk')
                 result = fixtures.EmergencyRescueRelevancePublicationTests().publish_fixture(
-                    article, photos=(chart, bird, coin), failed_provider=True, generated=True,
-                    scores={'pexels:73201': 0.98, 'pexels:73202': 0.95, 'pexels:73203': 0.88},
+                    article, photos=(chart, bird, recent, coin), failed_provider=True, generated=True,
+                    scores={'pexels:73201': 0.98, 'pexels:73202': 0.95, 'pexels:73203': 0.88, 'pexels:73204': 0.60},
                     local_usage=[{'asset_key': 'pexels:73203'}],
                 )
-                self.assertEqual(result.downloads, [('pexels:73203', coin['src']['large2x'])])
+                self.assertEqual(result.downloads, [('pexels:73204', coin['src']['large2x'])])
                 self.assertEqual(result.metadata['stock_relevance'], match)
-                self.assertEqual(result.metadata['emergency_original_rejection_reason'], 'local_history_identity_reuse')
+                self.assertEqual(result.metadata['emergency_original_rejection_reason'], 'score_below_threshold')
                 self.assertEqual(result.post_payload['featured_media'], fixtures.MEDIA_ID)
                 self.assertEqual(result.media_details['alt_text'], coin['alt'])
                 result.generation.assert_not_called()

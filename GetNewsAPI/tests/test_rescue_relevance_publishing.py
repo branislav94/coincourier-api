@@ -374,10 +374,11 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
             self.assertEqual(result.metadata['emergency_download_attempts'], 0)
             self.assertEqual(result.post_payload['featured_media'], MEDIA_ID)
 
-        self.assertEqual(off.metadata['asset_key'], incident.asset)
-        self.assertEqual(off.metadata['emergency_attempts'], 1)
-        self.assertEqual(off.media_details['alt_text'], 'bird')
-        off.generation.assert_not_called()
+        # With relevance off, the strict download is still rejected by content history.
+        self.assertEqual(off.metadata['provider'], 'grok')
+        self.assertEqual(off.metadata['emergency_attempts'], 0)
+        self.assertEqual(off.media_details['alt_text'], incident.focus)
+        off.generation.assert_called_once()
 
         self.assert_relevance_skip(enabled, article, incident.asset_id, 'relevance_no_subject_match')
         self.assertEqual(enabled.metadata['provider'], 'grok')

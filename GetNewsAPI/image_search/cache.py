@@ -146,7 +146,7 @@ class CachedHttpClient:
                     try:
                         data = response.json()
                     except Exception:
-                        raise ProviderUnavailable(provider, "invalid_response") from None
+                        raise ProviderUnavailable(provider, 'invalid_response', status_code=status, **diagnostics) from None
                     if not isinstance(data, dict):
                         raise ProviderUnavailable(provider, "invalid_response")
                     if not self._valid_payload(data, payload_validator):
@@ -157,7 +157,10 @@ class CachedHttpClient:
                             raise ProviderUnavailable(provider, "invalid_response")
                         if attempt >= self.max_retries:
                             raise ProviderUnavailable(provider, "invalid_response", retry_exhausted=True)
-                        self.sleeper(self._retry_after_delay(response.headers, delay))
+                        wait = self._retry_after_delay(response.headers, delay)
+                        if wait > 30:
+                            raise ProviderUnavailable(provider, 'invalid_response', retry_exhausted=True)
+                        self.sleeper(wait)
                         continue
                     return data
                 if status not in RETRYABLE_STATUSES:
@@ -172,11 +175,12 @@ class CachedHttpClient:
                         retry_exhausted=True,
                         **diagnostics,
                     )
-                retry_after = response.headers.get("Retry-After") if response.headers else None
-                try:
-                    delay = min(5.0, max(0.0, float(retry_after)))
-                except (TypeError, ValueError):
-                    delay = min(2.0, 0.5 * (2**attempt))
+                delay = self._retry_after_delay(response.headers, min(2.0, 0.5 * (2**attempt)))
+                # Never retry before the server permits it, or stall an article indefinitely.
+                if delay > 30:
+                    raise ProviderUnavailable(
+                        provider, 'http_error', status_code=status, retry_exhausted=True, **diagnostics,
+                    )
                 self.sleeper(delay)
             except ProviderUnavailable:
                 raise
@@ -260,12 +264,14 @@ class CachedHttpClient:
         url: str,
         *,
         data: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
         proxies: dict[str, str] | None = None,
         classify_edge_denials: bool = False,
         allow_redirects: bool | None = None,
     ) -> dict[str, Any]:
         return self._request_json(
             "POST", provider, url, data=data or {},
+            **({'headers': dict(headers)} if headers is not None else {}),
             classify_edge_denials=classify_edge_denials,
             **({"proxies": dict(proxies)} if proxies is not None else {}),
             **({"allow_redirects": allow_redirects} if allow_redirects is not None else {}),

@@ -39,6 +39,12 @@ that depicts a wallet. The generated prompt uses fixed event descriptions
 before article tags. These checks rely on provider descriptions. Review
 the actual crops for unmentioned tickers, logos and other contradictions.
 
+A single-asset story rejects two coequal competing assets. Stock screens
+described as displaying market quotes may show stale prices and are excluded.
+A story about tokenized stocks needs the named project or an illustration
+of the instrument. A generic blockchain globe is insufficient. The final
+search for these stories uses `tokenized stocks`.
+
 The relevance flag defaults to false. When enabled, every strict V2 selection
 and emergency rescue needs a direct or thematic match, including for stories
 without a recognized crypto topic. Published stock is always rechecked.
@@ -66,28 +72,20 @@ orientation checks, even if strict relevance scoring rejected it before those
 checks. Required attribution remains complete and bounded, including applicable
 CC BY modification notices. Unsupported or uncertain licenses are not relaxed.
 
-The emergency pool includes strict-safe unattempted deliveries and soft
-score/reuse rejections, in this order:
+Emergency rescue accepts only fresh stock. It can relax the score threshold
+for a relevant candidate. It cannot override a recent use, a conflicting
+subject, a failed credit check or the configured download limit.
 
 | Tier | Eligible candidate |
 |---|---|
-| 0 | Fresh delivery meeting its threshold, observed but not attempted by strict selection |
+| 0 | Fresh delivery meeting its threshold, observed but never attempted by strict selection |
 | 1 | Fresh below-threshold candidate |
-| 2 | Above-threshold candidate blocked by local identity/WordPress recent use |
-| 3 | Below-threshold candidate also blocked by recent identity/WordPress use |
-| 4 | Exact SHA/difference-hash local content-history candidate |
 
-Strict selection records each `(provider, usable_url)` in
-`strict_attempted_transports` immediately before starting its download. Tier 0
-requires no strict attempt and no score/history rejection, and passes the same
-independent hard checks as every other rescue candidate. It preserves
-`emergency_rescue_tier=0` and
-`emergency_original_rejection_reason=strict_unattempted`; it is never labeled
-below threshold. Thus a fresh safe candidate left behind by the strict global
-budget is tried before lower rescue tiers or final generation, within the
-separate emergency attempt budget. Existing URL-wide failure exclusions prevent
-a failed URL from returning through another provider, while a different valid
-delivery of the same asset remains eligible.
+Strict selection records each provider and URL before starting a download.
+A fresh candidate left over after the strict download limit receives
+`emergency_rescue_tier=0` and the reason `strict_unattempted`.
+If the initial results contain only known identities, healthy providers
+can use the remaining thematic query to find fresh alternatives.
 
 Within each tier, eligible direct matches come before thematic illustrations
 when the relevance flag is enabled for a crypto story. For candidates in the
@@ -104,14 +102,12 @@ conversion or attribution-persistence failures permanently exclude that exact
 delivery from rescue. Another valid delivery of the same identity can remain
 eligible. Known failed URLs are not retried through another provider in rescue.
 
-The emergency attempt limit bounds stock downloads. When a download matches
-recent content, rescue can defer it to try a fresh candidate. After the limit
-is reached, rescue may finish validating the cached bytes of deliveries it
-already charged and deferred. Each can be finished once, with affirmative
-relevance, byte, crop, enabled vision and WordPress attribution checks still
-in effect. No new search or stock download can run in this step. A zero limit
-disables these attempts. Fresh candidates and existing reuse tiers retain
-their priority while download attempts remain.
+The emergency attempt limit bounds stock downloads. A zero limit disables
+rescue. Local history and recent WordPress credits exclude used identities
+and aliases. A matching SHA-256 or a 64-bit difference hash within five bits
+excludes the asset group even under a different provider ID. The publisher
+also compares the final JPEG with recorded publication hashes before upload.
+No cached duplicate can return after the attempt limit.
 
 The publisher validates upload and required attribution inside candidate
 selection. An attribution update failure can therefore advance to another stock
@@ -125,11 +121,11 @@ failure. Strict provider summaries remain separate from rescue counters. No
 response bodies, article bodies, credentials or image bytes are logged.
 
 For a DEV rollout, count one `[IMG-V2] image_terminal` per article.
-Compare `final_image_source` and failures with the prior run, inspect
-published photos tagged `stock_relevance=thematic`, and check
-`emergency_cached_finishes` for completions after the attempt cap. These
-counts describe completed article routes. Paid provider retries have separate
-accounting.
+Compare `final_image_source` and failures with the prior run. Inspect
+published photos tagged `stock_relevance=thematic`. The compatibility field
+`emergency_cached_finishes` should stay at zero. Use `generation_attempts`
+and `generation_succeeded` to distinguish explicit provider attempts from
+a successful image response.
 
 For pixel checks on strict and rescue crops, follow the
 [DEV Vision review](GETNEWSAPI_STOCK_IMAGE_VISION.md).
@@ -146,8 +142,17 @@ through the normal publication path, with no generated-image calls.
 
 DEV opts in with `IMAGE_STOCK_LIBRARY_REUSE_ENABLED=true` (default `false`).
 This step requires V2 hybrid/stock routing, enabled emergency rescue and a
-positive rescue limit. After strict and emergency stock fail, the publisher
-checks up to 400 recent published rows with WordPress post and media IDs.
+positive rescue limit. Before strict search, the publisher reads the entire
+configured reuse window plus up to 400 older published media references.
+Only the configured WordPress origin qualifies. Missing dates count as recent.
+If the history read fails, selection stops with `stock_library_unavailable`
+before uploading stock or attempting paid generation.
+
+Recent IDs, aliases, and matching files remain excluded from the library.
+The most recent use of a shared attachment resets the cooldown, including
+when the latest row has lost its credit metadata. A provider rediscovering
+a known older photo cannot create a second attachment. If fresh selection
+and rescue fail, the publisher checks the eligible older library entries.
 
 Only enabled Pexels and Pixabay sources qualify. Original featured-media
 metadata must support the license, attribution and relevance to the new
@@ -159,7 +164,9 @@ The publisher verifies up to three attachments with read-only requests to
 the exact configured WordPress origin. Eligible Vision checks log
 `route=library`. On success the new post uses the existing media ID. The
 publisher leaves the original attachment, credits and media publication key
-intact. Look for `[IMG-LIBRARY]` and `stock_library_reused=True`.
+intact. Compare `[IMG-LIBRARY] selected media_id` with the original
+WordPress attachment and the published post’s featured media. Only count
+reuse when the IDs and credit match and `stock_library_reused=True`.
 
 Older rows record the provider download hash only. For these, the first
 reuse checks the WordPress attachment, description, credit and actual JPEG

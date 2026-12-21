@@ -149,11 +149,12 @@ class WikimediaRequestTests(unittest.TestCase):
         self.assertEqual(args, ("wikimedia", "bitcoin etf liquidity", WIKIMEDIA_SEARCH_URL))
         self.assertEqual(kwargs["params"], {
             "action": "query", "format": "json", "formatversion": 2, "generator": "search",
+            'errorformat': 'raw', 'gsrinfo': 'totalhits',
             "gsrsearch": "bitcoin etf liquidity", "gsrnamespace": 6, "gsrlimit": 10,
             "prop": "imageinfo", "iiprop": "url|size|mime|canonicaltitle|extmetadata", "iilimit": 1,
             "iiextmetadatalanguage": "en", "iiextmetadatafilter": EXTMETADATA_FIELDS, "maxlag": 5,
         })
-        self.assertEqual(kwargs["headers"], {"User-Agent": WIKIMEDIA_USER_AGENT})
+        self.assertEqual(kwargs['headers'], {'User-Agent': WIKIMEDIA_USER_AGENT, 'Accept': 'application/json'})
         self.assertIn("CoinCourier", WIKIMEDIA_USER_AGENT)
         self.assertIn("GetNewsAPI", WIKIMEDIA_USER_AGENT)
         self.assertIn("https://github.com/branislav94/coincourier-api", WIKIMEDIA_USER_AGENT)
@@ -187,9 +188,72 @@ class WikimediaRequestTests(unittest.TestCase):
         self.assertNotIn("wikimedia", IMAGE_SEARCH_PROVIDERS)
 
     def test_legitimate_empty_pages_and_empty_generator_are_valid(self) -> None:
-        for payload in ({"query": {"pages": []}}, {"batchcomplete": True}):
+        '''Respect completed empty generators and explicit zero counts.'''
+        for payload in (
+            {'query': {'pages': []}}, {'batchcomplete': True}, {'batchcomplete': ''},
+            {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 0}}},
+            {'batchcomplete': True, 'warnings': [{'code': 'deprecation'}, {'code': 'deprecation-help'}]},
+        ):
             with self.subTest(payload=payload):
                 self.assertEqual(WikimediaProvider(client=PayloadClient(payload)).search("bitcoin"), [])
+
+    def test_deleted_file_does_not_discard_other_valid_files(self) -> None:
+        '''Ignore an explicitly missing file even if the search index still contains it.'''
+        deleted = {'ns': 6, 'title': 'File:Removed.jpg', 'missing': True}
+        provider = WikimediaProvider(client=PayloadClient({'query': {'pages': [deleted, page()]}}))
+        self.assertEqual([item.asset_key for item in provider.search('bitcoin')], ['wikimedia:123'])
+        self.assertEqual(provider.last_search_rejections, {'missing_file': 1})
+
+    def test_search_pagination_keeps_completed_first_page_eligible(self) -> None:
+        '''Further search hits are outside the requested batch of file metadata.'''
+        for cursor in ({'gsroffset': 10}, {'gsroffset': 10, 'continue': 'gsroffset||'}):
+            with self.subTest(cursor=cursor):
+                payload = {'batchcomplete': True, 'continue': cursor,
+                           'query': {'pages': [page()], 'searchinfo': {'totalhits': 35}}}
+                provider = WikimediaProvider(client=PayloadClient(payload))
+                self.assertEqual([item.asset_key for item in provider.search('bitcoin')], ['wikimedia:123'])
+
+    def test_partial_image_metadata_never_counts_as_a_complete_page(self) -> None:
+        '''Even a usable file cannot turn an incomplete property batch into exhaustion.'''
+        for cursor in (
+            None, 'private-cursor', [], {}, {'continue': '-||'}, {'iicontinue': 'private-cursor'},
+            {'gsroffset': 10, 'iicontinue': 'private-cursor'}, {'gsroffset': True}, {'gsroffset': 0},
+            {'gsroffset': -1}, {'gsroffset': 'broken'}, {'gsroffset': 10, 'continue': ''},
+            {'gsroffset': 10, 'continue': 12}, {'unknown': 1, 'gsroffset': 10},
+        ):
+            with self.subTest(cursor=cursor):
+                payload = {'batchcomplete': True, 'continue': cursor, 'query': {'pages': [page()]}}
+                provider = WikimediaProvider(client=PayloadClient(payload))
+                downloader = StaticDownloader()
+                result = search_images(ARTICLE, providers=[provider], downloader=downloader,
+                                       local_usage=[], recent_wp_usage=[])
+                self.assertIn('invalid_response', result.provider_failures['wikimedia'])
+                self.assertNotIn('private-cursor', result.provider_failures['wikimedia'])
+                self.assertEqual(downloader.calls, [])
+                self.assertFalse(result.all_available_providers_exhausted)
+                self.assertFalse(result.generation_allowed)
+
+    def test_partial_or_ambiguous_empties_never_unlock_generation(self) -> None:
+        '''No continuation, warning, or positive hit count may masquerade as exhaustion.'''
+        for payload in (
+            {'batchcomplete': True, 'query': {}},
+            {'batchcomplete': False, 'query': {'pages': []}},
+            {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': False}}},
+            {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 0, 'approximate_totalhits': True}}},
+            {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 4}, 'pages': []}},
+            {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 0}, 'pages': [page()]}},
+            {'query-continue': {'imageinfo': {'iicontinue': 'cursor'}}, 'query': {'pages': [page()]}},
+            {'batchcomplete': True, 'continue': {'gsroffset': 10}, 'query': {'pages': []}},
+            {'batchcomplete': True, 'warnings': [{'code': 'badvalue'}], 'query': {'pages': []}},
+            {'batchcomplete': True, 'query': {'pages': [page(), {}]}},
+            {'batchcomplete': True, 'query': {'pages': [{**page(), 'missing': True}]}},
+        ):
+            with self.subTest(payload=payload):
+                provider = WikimediaProvider(client=PayloadClient(payload))
+                result = search_images(ARTICLE, providers=[provider], local_usage=[], recent_wp_usage=[])
+                self.assertIn('invalid_response', result.provider_failures['wikimedia'])
+                self.assertFalse(result.all_available_providers_exhausted)
+                self.assertFalse(result.generation_allowed)
 
     def test_malformed_payloads_and_http_200_api_errors_fail(self) -> None:
         for payload in ({}, {"query": {}}, {"query": {"pages": {}}}, {"query": {"pages": [{}]}}, {"batchcomplete": True, "warnings": {"query": "ignored parameter"}}, {"batchcomplete": True, "continue": {"gsroffset": 10}}, {"error": {"code": "badvalue", "info": "private request details"}}, {"error": {"code": "maxlag", "info": "server busy"}}):
@@ -368,6 +432,82 @@ class WikimediaLiveCompatibilityTests(unittest.TestCase):
 
 
 class WikimediaRetryTests(unittest.TestCase):
+    def test_completed_zero_hits_allow_the_next_query_to_find_eligible_stock(self) -> None:
+        '''A provider must remain available after a legitimate empty first query.'''
+        empty = {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 0}}}
+        hit = {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 1}, 'pages': [page()]}}
+        client, session, sleeper = self.client([empty, hit, empty])
+        result = search_images(ARTICLE, providers=[WikimediaProvider(client=client)], downloader=StaticDownloader(),
+                               local_usage=[], recent_wp_usage=[])
+        self.assertEqual(result.provider_failures, {})
+        self.assertEqual(result.candidate.asset_key, 'wikimedia:123')
+        self.assertGreaterEqual(session.request.call_count, 2)
+        sleeper.assert_not_called()
+
+    def test_raw_api_errors_use_the_same_retry_budget_as_legacy(self) -> None:
+        '''A recoverable raw-format error is never cached as an empty search.'''
+        for code, expected in (('maxlag', 8), ('ratelimited', 5)):
+            with self.subTest(code=code):
+                client, session, sleeper = self.client([
+                    {'errors': [{'code': code, 'data': {'lag': 8}}]}, {'batchcomplete': True},
+                ])
+                self.assertEqual(WikimediaProvider(client=client).search('bitcoin'), [])
+                self.assertEqual(session.request.call_count, 2)
+                sleeper.assert_called_once_with(expected)
+                client._write_cache.assert_called_once()
+                self.assertEqual(client._write_cache.call_args.args[1], {'batchcomplete': True})
+
+    def test_unsafe_error_data_is_redacted_and_never_retried_or_cached(self) -> None:
+        '''Never emit raw upstream codes, text, URLs or response fragments.'''
+        for payload, category in (
+            ({'errors': [{'code': 'private-code', 'text': 'private-error'}]}, 'api_error'),
+            ({'warnings': [{'code': 'private-warning'}], 'batchcomplete': True}, 'unexpected_warning'),
+            ({'query': {'pages': 'private-response'}}, 'invalid_pages'),
+        ):
+            with self.subTest(category=category):
+                client, session, sleeper = self.client([payload])
+                with self.assertLogs('image_search.providers.wikimedia', level='WARNING') as captured:
+                    with self.assertRaises(ProviderUnavailable) as caught:
+                        WikimediaProvider(client=client).search('bitcoin')
+                self.assertIn('payload_rejected=' + category, ' '.join(captured.output))
+                self.assertNotIn('private', ' '.join(captured.output) + str(caught.exception))
+                self.assertEqual(session.request.call_count, 1)
+                sleeper.assert_not_called()
+                client._write_cache.assert_not_called()
+
+    def test_html_denial_is_distinct_from_a_malformed_success(self) -> None:
+        '''Preserve only an allowlisted content type and HTTP status on invalid bodies.'''
+        for status, reason in ((403, 'edge_access_denied'), (200, 'invalid_response')):
+            with self.subTest(status=status):
+                client, session, sleeper = self.client([{}], statuses=[status], headers=[{'Content-Type': 'text/html'}])
+                session.request.side_effect = [Mock(status_code=status, headers={'Content-Type': 'text/html'},
+                                                    json=Mock(side_effect=ValueError('private-body')))]
+                with self.assertRaises(ProviderUnavailable) as caught:
+                    WikimediaProvider(client=client).search('bitcoin')
+                self.assertEqual(caught.exception.reason, reason)
+                self.assertEqual(caught.exception.status_code, status)
+                self.assertEqual(caught.exception.content_type, 'text/html')
+                self.assertNotIn('private', str(caught.exception))
+                sleeper.assert_not_called()
+                client._write_cache.assert_not_called()
+
+    def test_rate_limit_respects_server_delay_without_unbounded_waits(self) -> None:
+        '''Do not retry early or sleep indefinitely on a long Retry-After.'''
+        client, _, sleeper = self.client([{}, {'batchcomplete': True}], statuses=[429, 200],
+                                         headers=[{'Retry-After': '15'}, {}])
+        self.assertEqual(WikimediaProvider(client=client).search('bitcoin'), [])
+        sleeper.assert_called_once_with(15)
+        for status in (429, 200):
+            with self.subTest(status=status):
+                client, session, sleeper = self.client([{'error': {'code': 'ratelimited'}}],
+                                                       statuses=[status], headers=[{'Retry-After': '900'}])
+                with self.assertRaises(ProviderUnavailable) as caught:
+                    WikimediaProvider(client=client).search('bitcoin')
+                self.assertTrue(caught.exception.retry_exhausted)
+                self.assertEqual(session.request.call_count, 1)
+                sleeper.assert_not_called()
+                client._write_cache.assert_not_called()
+
     @staticmethod
     def client(payloads: list[dict], *, headers: list[dict] | None = None, statuses: list[int] | None = None, max_retries: int = 1):
         responses = []

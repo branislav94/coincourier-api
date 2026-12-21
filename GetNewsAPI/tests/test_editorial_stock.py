@@ -11,7 +11,7 @@ from publishing.wordpress.publisher import build_image_prompt
 from publishing.wordpress.stock_library import _ranked
 
 from . import test_rescue_relevance_publishing as fixtures
-from .test_stock_library import _row
+from .test_stock_library import _history, _row
 from .test_stock_subject_selection import pexels_photo
 
 
@@ -87,8 +87,8 @@ class EditorialStockTests(unittest.TestCase):
             with self.subTest(post=post):
                 article = fixtures.identity_review_article(post, title, lead)
                 photos = _ranked(
-                    [_row(91, wrong, stock_relevance='direct'), _row(92, right)],
-                    article, ImageSearchResult(), lambda url: url.startswith('https://dev.example/'),
+                    _history(_row(91, wrong, stock_relevance='direct'), _row(92, right)),
+                    article, ImageSearchResult(),
                 )
                 self.assertEqual([photo.media_id for photo in photos], [92])
 

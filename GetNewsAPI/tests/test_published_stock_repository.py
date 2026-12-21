@@ -2,6 +2,7 @@
 
 import sqlite3
 import unittest
+from datetime import datetime
 from unittest.mock import Mock
 
 from repositories.publication import PublicationRepository
@@ -23,9 +24,11 @@ class PublishedStockRepositoryTests(unittest.TestCase):
         self.conn = Mock()
         self.cursor = self.conn.cursor.return_value
 
-        def execute(statement: str, params: tuple[int, ...]) -> None:
+        def execute(statement: str, params: tuple[int | datetime, ...]) -> None:
             '''Evaluate the production SELECT with native bound parameters.'''
-            result = self.db.execute(statement.replace('%s', '?'), params)
+            result = self.db.execute(statement.replace('%s', '?'), tuple(
+                v.isoformat(' ') if isinstance(v, datetime) else v for v in params
+            ))
             self.cursor.fetchall.return_value = [dict(row) for row in result]
 
         self.cursor.execute.side_effect = execute
@@ -49,7 +52,7 @@ class PublishedStockRepositoryTests(unittest.TestCase):
         self.assertEqual([row['wp_post_id'] for row in rows], [13, 12, 11])
         self.assertEqual(rows[-1], {
             'wp_media_id': 45, 'wp_post_id': 11, 'wp_post_url': 'https://site.test/11',
-            'wp_media_metadata_json': 'not json',
+            'wp_media_metadata_json': 'not json', 'stock_used_at': '2026-12-01',
         })
         self.assertIsNone(rows[1]['wp_media_metadata_json'])
         self.conn.cursor.assert_called_once_with(dictionary=True)
@@ -73,3 +76,23 @@ class PublishedStockRepositoryTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.repo.recent_published_stock(limit=True)
         self.connect.assert_not_called()
+
+    def test_cooldown_does_not_consume_the_page_of_reusable_stock(self) -> None:
+        '''Include recent uses and the bounded old page even with more than 400 recent posts.'''
+        self.db.executemany(
+            'INSERT INTO rich_crpytonews (id, published, wp_post_id, wp_media_id, published_at) '
+            'VALUES (?, 1, ?, 1, ?)',
+            ((i, i, '2026-12-18' if i > 3 else '2026-11-30') for i in range(1, 405)),
+        )
+        since = datetime(2026, 12, 1)
+        rows = self.repo.recent_published_stock(limit=1, recent_since=since)
+        self.assertEqual(len(rows), 402)
+        self.assertEqual(rows[-1]['wp_post_id'], 3)
+        self.db.executemany(
+            'INSERT INTO rich_crpytonews (id, published, wp_post_id, wp_media_id) VALUES (?, 1, ?, 1)',
+            ((i, i) for i in range(405, 1005)),
+        )
+        rows = self.repo.recent_published_stock(limit=1, recent_since=since)
+        self.assertEqual(len(rows), 1002)
+        self.assertEqual(rows[-1]['wp_post_id'], 3)
+        self.assertIn(1004, {row['wp_post_id'] for row in rows[:-1]})

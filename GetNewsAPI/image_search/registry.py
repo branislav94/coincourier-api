@@ -7,9 +7,12 @@ from config import IMAGE_SEARCH_PROVIDERS
 from .cache import CachedHttpClient
 from .provider import ImageSearchProvider
 from .providers import OpenverseProvider, PexelsProvider, PixabayProvider, WikimediaProvider
+from .providers.openverse import OpenverseCooldown
 
 
 logger = logging.getLogger(__name__)
+# Runtime instances use the same configured route. Keep injected clients isolated.
+_OPENVERSE_COOLDOWN = OpenverseCooldown()
 
 
 def build_provider_registry(
@@ -20,7 +23,7 @@ def build_provider_registry(
     factories = {
         "pexels": lambda: PexelsProvider(client=client or CachedHttpClient()),
         "pixabay": lambda: PixabayProvider(client=client or CachedHttpClient()),
-        "openverse": lambda: OpenverseProvider(client=client or CachedHttpClient()),
+        'openverse': lambda: OpenverseProvider(client=client, cooldown=_OPENVERSE_COOLDOWN if client is None else None),
         "wikimedia": lambda: WikimediaProvider(client=client or CachedHttpClient()),
     }
     providers: list[ImageSearchProvider] = []

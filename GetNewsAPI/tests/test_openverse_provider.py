@@ -10,10 +10,11 @@ import requests
 
 from image_search.cache import CachedHttpClient
 from image_search.provider import ProviderUnavailable
-from image_search.providers.openverse import OpenverseProvider
+from image_search.providers.openverse import IDENTIFICATION_HEADERS, OpenverseCooldown, OpenverseProvider
 from image_search.providers.pexels import PexelsProvider
 from image_search.providers.pixabay import PixabayProvider
 from image_search.providers.wikimedia import WikimediaProvider
+from image_search.registry import build_provider_registry
 from image_search.selection import search_images
 
 
@@ -51,7 +52,9 @@ class OpenverseTransportTests(unittest.TestCase):
         self.assertEqual(provider.search("bitcoin"), [])
         args, kwargs = session.request.call_args
         self.assertEqual(args, ("GET", OFFICIAL_BASE + "images/"))
-        self.assertEqual(kwargs["headers"], {})
+        self.assertEqual(kwargs['headers'], IDENTIFICATION_HEADERS)
+        self.assertIn('CoinCourierGetNewsAPI', kwargs['headers']['User-Agent'])
+        self.assertEqual(kwargs['headers']['Accept'], 'application/json')
         self.assertEqual(kwargs["proxies"], DIRECT_PROXIES)
         self.assertFalse(kwargs["allow_redirects"])
         self.assertEqual(kwargs["params"]["q"], "bitcoin")
@@ -69,7 +72,8 @@ class OpenverseTransportTests(unittest.TestCase):
             "client_id": "configured-client-id", "client_secret": "configured-client-secret",
             "grant_type": "client_credentials",
         })
-        self.assertEqual(second.kwargs["headers"], {"Authorization": "Bearer oauth-access-token"})
+        self.assertEqual(first.kwargs['headers'], IDENTIFICATION_HEADERS)
+        self.assertEqual(second.kwargs['headers'], {**IDENTIFICATION_HEADERS, 'Authorization': 'Bearer oauth-access-token'})
         self.assertEqual(third.kwargs["headers"], second.kwargs["headers"])
         self.assertFalse(first.kwargs["allow_redirects"])
         self.assertNotIn("oauth-access-token", repr(write.call_args_list))
@@ -84,9 +88,65 @@ class OpenverseTransportTests(unittest.TestCase):
         self.assertEqual(session.request.call_count, 1)
         self.assertEqual(session.request.call_args.args[0], "GET")
         self.assertEqual(session.request.call_args.kwargs["headers"], {
+            **IDENTIFICATION_HEADERS,
             "Authorization": "Bearer temporary-diagnostic-token",
         })
         self.assertNotIn("temporary-diagnostic-token", repr(write.call_args))
+
+    def test_edge_denial_is_shared_for_one_worker_and_expires(self) -> None:
+        '''OAuth and search denials suppress redundant traffic without reporting exhaustion.'''
+        for oauth in (False, True):
+            with self.subTest(oauth=oauth):
+                denied = response(403, headers={'Content-Type': 'text/html'})
+                replies = [denied, response(payload={'access_token': 'ok'}), response()] if oauth else [denied, response()]
+                cooldown = OpenverseCooldown()
+                credentials = {'client_id': 'id', 'client_secret': 'secret'} if oauth else {}
+                provider, _, session = provider_fixture(replies, cooldown=cooldown, **credentials)
+                later, _, later_session = provider_fixture([], cooldown=cooldown, **credentials)
+                with patch('image_search.providers.openverse.time.monotonic', return_value=100):
+                    with self.assertRaises(ProviderUnavailable):
+                        provider.search('bitcoin')
+                    result = search_images({'title': 'Ether news'}, providers=[later],
+                                           local_usage=[], recent_wp_usage=[])
+                self.assertIn('edge_access_denied', result.provider_failures['openverse'])
+                self.assertFalse(result.generation_allowed)
+                self.assertFalse(result.all_available_providers_exhausted)
+                later_session.request.assert_not_called()
+                self.assertEqual(session.request.call_count, 1)
+                with patch('image_search.providers.openverse.time.monotonic', return_value=221):
+                    self.assertEqual(provider.search('ether'), [])
+                self.assertEqual(session.request.call_count, 3 if oauth else 2)
+
+    def test_page_size_is_positive_and_bounded_by_runtime_and_access_tier(self) -> None:
+        '''Avoid sending an out-of-range page size even with a larger global budget.'''
+        with patch('image_search.providers.openverse.IMAGE_SEARCH_RESULTS_PER_QUERY', 100):
+            for configured, token, expected in ((0, '', 1), (500, '', 20), (500, 'token', 50)):
+                with self.subTest(configured=configured, expected=expected):
+                    provider, _, session = provider_fixture([response()], per_page=configured, access_token=token)
+                    provider.search('bitcoin')
+                    self.assertEqual(session.request.call_args.kwargs['params']['page_size'], expected)
+
+    def test_default_registry_shares_denials_without_affecting_injected_routes(self) -> None:
+        '''A later article uses the same cooldown, while a diagnostic client stays independent.'''
+        with patch('image_search.registry._OPENVERSE_COOLDOWN', OpenverseCooldown()):
+            first, = build_provider_registry(('openverse',))
+            second, = build_provider_registry(('openverse',))
+            with patch.object(first.client, 'get_json', side_effect=ProviderUnavailable(
+                'openverse', 'edge_access_denied', status_code=403,
+            )), patch.object(first, '_headers', return_value={}):
+                with self.assertRaises(ProviderUnavailable):
+                    first.search('bitcoin')
+            with patch.object(second.client, 'get_json') as request:
+                with self.assertRaises(ProviderUnavailable) as suppressed:
+                    second.search('ethereum')
+                self.assertIsNone(suppressed.exception.status_code)
+                request.assert_not_called()
+            injected = Mock()
+            injected.get_json.return_value = {'results': []}
+            independent, = build_provider_registry(('openverse',), client=injected)
+            with patch.object(independent, '_headers', return_value={}):
+                self.assertEqual(independent.search('ethereum'), [])
+            injected.get_json.assert_called_once()
 
     def test_partial_credentials_fail_without_anonymous_request(self):
         for credentials in ({"client_id": "id"}, {"client_secret": "secret"}):
