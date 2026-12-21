@@ -1,5 +1,47 @@
 # Image-provider live compatibility
 
+## Authenticated search and provider evidence (after PR #26)
+
+The December 21 Openverse OAuth diagnostic returned HTTP 403 with an HTML
+body and `cf-mitigated: challenge`. The header identifies a
+[Cloudflare challenge](https://developers.cloudflare.com/cloudflare-challenges/challenge-types/challenge-pages/detect-response/).
+No bearer token was returned and the image endpoint was never called.
+Credential validity remains unknown. Send the UTC timestamp and Ray ID
+privately to Openverse support for review. Never send secrets or raw responses.
+
+The application follows the [Openverse token contract](https://api.openverse.org/v1/).
+It submits a form with the client credentials, then uses the token for search.
+Articles on one worker share an in-memory grant only for identical credentials,
+token endpoint, search endpoint and proxy. The worker renews before expiry.
+An HTTP 401 on a reused grant permits one renewal. A challenge ends the attempt
+immediately, including on a normally retryable status. Neither a challenge
+nor cooldown proves that a search ran or that stock was exhausted.
+
+After the provider resolves access, this optional DEV diagnostic checks
+the complete OAuth and search sequence without downloading an image.
+
+```sh
+python -B openverse_probe.py --path direct --mode authenticated --identify --query ethereum
+```
+
+It makes one token request and, only on success, one uncached search with
+that token. There are no automatic retries. Check `phase`, `token_received`,
+`http_status`, `cf_challenge` and the result counts. A token alone verifies
+only the first phase. The three independent checks in `--mode all` are unchanged.
+
+Wikimedia now uses normalized full-text searches in the File namespace,
+omitting unused snippets. Temporary CirrusSearch errors and timeout warnings
+share the HTTP retry limit. Unknown or mixed errors remain failures.
+The original `payload_rejected=api_error` record lacked a specific upstream
+code. Verify the new bounded categories before attributing that failure
+to any particular cause.
+
+For either provider, require a fresh `search_complete=true` record for that
+provider before claiming a successful search. Wikimedia marks a validated
+response after an API retry with `search_recovered=True`. Cached pages do
+not produce either marker. A complete response can still have zero usable
+images after validation.
+
 ## Provider recovery and verification (2026-12-21)
 
 The December 20 DEV audit recorded HTML 403 from Openverse and repeated
@@ -152,7 +194,7 @@ not change application fallback behavior.
 
 `--path direct` ignores custom endpoints/proxy settings. `--path configured`
 uses them. `--path both` compares both paths without automatic failover. Each
-operation makes at most one uncached request with the common bounded timeout;
+phase makes at most one uncached request with the common bounded timeout.
 OAuth/bearer operations lacking credentials are skipped. The query defaults to
 `bitcoin` and search requests only one result. No image generation, image download,
 database or WordPress operation is performed.

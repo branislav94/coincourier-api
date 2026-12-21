@@ -44,6 +44,7 @@ class CachedHttpClient:
         self.timeout = timeout
         self.max_retries = max(0, max_retries)
         self.sleeper = sleeper
+        self.last_cache_hit = False
 
     def _cache_path(self, provider: str, query: str, params: dict[str, Any], url: str = "") -> Path:
         public_params = {
@@ -140,8 +141,8 @@ class CachedHttpClient:
                 response = self.session.request(method, url, timeout=self.timeout, **kwargs)
                 status = int(response.status_code)
                 diagnostics = self._safe_response_diagnostics(response) if classify_edge_denials else {}
-                if status == 403 and diagnostics.get("content_type") == "text/html":
-                    raise ProviderUnavailable(provider, "edge_access_denied", status_code=status, **diagnostics)
+                if diagnostics.get('cf_challenge') or (status == 403 and diagnostics.get('content_type') == 'text/html'):
+                    raise ProviderUnavailable(provider, 'edge_access_denied', status_code=status, **diagnostics)
                 if 200 <= status < 300:
                     try:
                         data = response.json()
@@ -219,10 +220,12 @@ class CachedHttpClient:
         classify_edge_denials: bool = False,
         allow_redirects: bool | None = None,
     ) -> dict[str, Any]:
+        self.last_cache_hit = False
         params = params or {}
         path = self._cache_path(provider, query, params, url)
         cached = self._read_cache(path)
         if cached is not None and self._valid_payload(cached, payload_validator):
+            self.last_cache_hit = True
             return cached
         data = self._request_json(
             "GET", provider, url, headers=headers, params=params,
@@ -243,6 +246,7 @@ class CachedHttpClient:
             "content_type": content_type,
             "server_cloudflare": str(headers.get("Server") or "").strip().lower() == "cloudflare",
             "cf_ray_present": bool(headers.get("CF-Ray")),
+            'cf_challenge': str(headers.get('cf-mitigated') or headers.get('CF-Mitigated') or '').strip().lower() == 'challenge',
         }
 
     @staticmethod

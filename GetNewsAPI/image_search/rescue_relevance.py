@@ -9,15 +9,17 @@ from .models import ImageCandidate
 from .queries import ETH_ZURICH, MARKET_TERMS
 from .subject import depicts_wild_bird, subject_article_headline, subject_article_lead
 from .topic_relevance import (
-    conflicting_asset, crypto_image_match, crypto_story, depicted_assets, depicts_primary_asset, depicts_tokenized_equity,
+    ambiguous_asset_scene, conflicting_asset, crypto_image_match, crypto_story, depicted_assets,
+    depicts_primary_asset, depicts_tokenized_equity,
     descriptive_text, misleading_asset_chart, primary_market_graphic, primary_story_assets, specific_stock_topic,
 )
 
 
 _NAME_PAIR = re.compile(r"(?=\b([A-Z][a-z]+)\s+([A-Z][a-z]+)\b)")
 _NAME_WORD = re.compile(r"\b[A-Z][A-Za-z]+\b")
-_PIXABAY_SLUG = re.compile(
-    r'https://(?:www\.)?pixabay\.com/(?:[a-z]{2}/)?photos/([a-z0-9-]{1,250})-\d+/?', re.I,
+_PHOTO_SLUG = re.compile(
+    r'https://(?:www\.)?(?:pixabay\.com/(?:[a-z]{2}/)?photos|pexels\.com/photo)/'
+    r'([a-z0-9-]{1,250})-\d+/?(?:[?#].*)?', re.I,
 )
 _LOCATION_MENTION = re.compile(
     r"\b(?i:in|near|outside|around|at) (?:(?i:the) )?[A-Z][A-Za-z]+(?: [A-Z][A-Za-z]+)*\b",
@@ -104,19 +106,15 @@ def _shares_named_subject(story: str, description: str) -> bool:
 def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -> str:
     '''Classify provider evidence as direct, thematic, or a bounded rejection reason.'''
     description = descriptive_text(candidate.subject_text, creator_name=candidate.creator_name)
-    if not re.search(r'\w', description):
-        return 'relevance_no_description'
-
     headline, lead = subject_article_headline(article), subject_article_lead(article)
     story = f'{headline} {lead}'
     public = descriptive_text(candidate.photo_description, creator_name=candidate.creator_name)
     expected = primary_story_assets(article)
     if conflicting_asset(expected, description, public):
         return 'relevance_no_subject_match'
-    # Older Pixabay attachments sometimes retain only the first tag. A conflicting
-    # photo slug can disqualify that sparse evidence, never supply a positive match.
-    if expected and candidate.provider == 'pixabay' and re.fullmatch(r'\w+', description):
-        slug = _PIXABAY_SLUG.fullmatch(candidate.source_page_url or '')
+    # A page slug may expose an omitted competitor, never establish a positive match.
+    if expected and candidate.provider in {'pixabay', 'pexels'}:
+        slug = _PHOTO_SLUG.fullmatch(candidate.source_page_url or '')
         if slug and conflicting_asset(expected, slug[1].replace('-', ' ')):
             return 'relevance_no_subject_match'
 
@@ -124,8 +122,11 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
     # Check both provider copy and public alt before any direct-match shortcut.
     # An asset mention in a headline does not justify unrelated market data.
     focus = headline or lead
-    market = _MARKET_EVENT.search(focus) or _MARKET_ANALYSIS.search(focus)
+    market_event = _MARKET_EVENT.search(focus)
+    market = bool(market_event or _MARKET_ANALYSIS.search(focus))
     for text in {description, public} - {''}:
+        if ambiguous_asset_scene(expected, text, market=market):
+            return 'relevance_no_subject_match'
         if event == 'research' and depicted_assets(text):
             return 'relevance_no_subject_match'
         if misleading_asset_chart(article, text) or (not market and primary_market_graphic(text)):
@@ -136,6 +137,10 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
             return 'relevance_no_subject_match'
         if _GENERIC_SCENE.search(text) and not _GENERIC_SCENE.search(story):
             return 'relevance_no_subject_match'
+    # Missing text permits another delivery. Check the alt and slug first so
+    # an empty caption cannot conceal conflicting evidence from the group.
+    if not re.search(r'\w', description):
+        return 'relevance_no_description'
     if event == 'research':
         if ETH_ZURICH.search(description) and re.search(r'\b(?:campus|building|logo|university)\b', description, re.I):
             return 'direct'
@@ -152,9 +157,7 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
     generic_chart = _TRADING_CHART.search(description) and (
         set(re.findall(r'[\w]+', description.lower())) <= _GENERIC_CHART_WORDS
     )
-    if generic_chart and (
-        _MARKET_EVENT.search(story) or (crypto_story(article) and _MARKET_ANALYSIS.search(story))
-    ):
+    if generic_chart and market and (market_event or crypto_story(article)):
         return 'direct'
     if _MINING.search(story) and _ELECTRICITY.search(story) and (
         _GRID_STRUCTURE.search(description) or (_PYLON.search(description) and _ELECTRICITY.search(description))

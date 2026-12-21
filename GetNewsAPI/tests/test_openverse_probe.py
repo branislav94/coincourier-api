@@ -16,6 +16,69 @@ def response(status=200, payload=None, *, headers=None):
 
 
 class OpenverseProbeTests(unittest.TestCase):
+    def test_authenticated_search_uses_only_the_fresh_grant(self) -> None:
+        '''Exercise the deployed form and Bearer sequence without persistent cache or a token override.'''
+        session = Mock()
+        session.request.side_effect = [response(payload={'access_token': 'fresh-private-grant'}), response()]
+        with (
+            patch.object(probe.requests, 'Session', return_value=session),
+            patch('image_search.cache.Path.write_text') as write,
+            redirect_stdout(io.StringIO()) as output,
+        ):
+            status = probe.main(['--mode', 'authenticated', '--identify', '--query', 'ethereum'])
+        self.assertEqual(status, 0)
+        post, get = session.request.call_args_list
+        self.assertEqual(post.args, ('POST', probe.OFFICIAL_TOKEN_URL))
+        self.assertEqual(post.kwargs['data']['grant_type'], 'client_credentials')
+        self.assertEqual(get.args, ('GET', probe.OFFICIAL_API_BASE_URL + 'images/'))
+        self.assertEqual(get.kwargs['headers']['Authorization'], 'Bearer fresh-private-grant')
+        self.assertEqual(get.kwargs['params']['page_size'], 1)
+        self.assertEqual(get.kwargs['params']['q'], 'ethereum')
+        self.assertFalse(post.kwargs['allow_redirects'] or get.kwargs['allow_redirects'])
+        record = json.loads(output.getvalue())
+        self.assertEqual((record['oauth_status'], record['http_status'], record['phase']), (200, 200, 'search'))
+        self.assertTrue(record['token_received'])
+        self.assertNotIn('private', output.getvalue())
+        write.assert_not_called()
+
+    def test_authenticated_challenge_stops_before_search(self) -> None:
+        '''Replay the production challenge without storing a Ray value, credentials or HTML.'''
+        session = Mock()
+        challenge = response(403, headers={
+            'Content-Type': 'text/html', 'Server': 'cloudflare', 'CF-Ray': 'private-ray',
+            'cf-mitigated': 'challenge', 'Set-Cookie': 'private-cookie',
+        })
+        session.request.return_value = challenge
+        record, = probe.run_probes(path='direct', mode='authenticated', session=session, identify=True)
+        self.assertEqual(session.request.call_count, 1)
+        challenge.json.assert_not_called()
+        self.assertEqual((record['phase'], record['reason']), ('oauth', 'edge_access_denied'))
+        self.assertTrue(record['cf_challenge'])
+        self.assertFalse(record['token_received'])
+        self.assertNotIn('private', json.dumps(record))
+
+    def test_authenticated_error_is_bound_to_the_correct_phase(self) -> None:
+        '''Failed search transport cannot inherit HTTP success, trigger refresh or leak exception text.'''
+        for failure, expected in ((response(401), 401), (RuntimeError('private reason'), None)):
+            with self.subTest(expected=expected):
+                session = Mock()
+                session.request.side_effect = [response(payload={'access_token': 'private-grant'}), failure]
+                record, = probe.run_probes(path='direct', mode='authenticated', session=session)
+                self.assertEqual(session.request.call_count, 2)
+                self.assertEqual((record['phase'], record['outcome']), ('search', 'failed'))
+                self.assertEqual(record['oauth_status'], 200)
+                self.assertEqual(record.get('http_status'), expected)
+                self.assertNotIn('private', json.dumps(record))
+
+    def test_missing_or_incomplete_credentials_never_trigger_search(self) -> None:
+        '''Do not report unauthenticated traffic as a credential check.'''
+        for client_id in ('', 'private-client-id', '  '):
+            session = Mock()
+            with patch.multiple(probe, OPENVERSE_CLIENT_ID=client_id, OPENVERSE_CLIENT_SECRET=''):
+                record, = probe.run_probes(path='direct', mode='authenticated', session=session)
+            self.assertIn(record['outcome'], ('skipped', 'failed'))
+            session.request.assert_not_called()
+
     def setUp(self):
         settings = patch.multiple(
             probe, OPENVERSE_API_BASE_URL="https://relay.example/v1/",

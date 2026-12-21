@@ -66,7 +66,7 @@ from image_search.models import ImageSearchResult, RescueValidationResult
 from image_search.photo_description import normalize_photo_description
 from image_search.preparation import cover_bytes_to_1536x1024 as _cover_bytes_to_1536x1024
 from .attribution import build_public_attribution
-from .stock_library import load_stock_history, reuse_published_stock
+from .stock_library import load_stock_history, reuse_published_stock, saved_stock_eligible
 from image_search.license_policy import normalize_license_name
 from image_search.reuse import record_image_usage
 from image_search.subject_policy import article_correlation_id
@@ -1507,7 +1507,7 @@ def _upload_v2_stock_route(
     image_meta: dict[str, Any],
     primary_generated_provider: str,
 ) -> tuple[int | None, dict[str, Any]]:
-    '''Try strict stock, live rescue and the published library before generation.'''
+    '''Try strict stock, verified shared attachments and live rescue before generation.'''
     context: dict[str, Any] = {}
     ready: tuple[int | None, dict[str, Any]] | None = None
     vision_check: VisionCheck | None = None
@@ -1674,16 +1674,8 @@ def _upload_v2_stock_route(
         topic = classify_vision_topic(article)
         if topic in {"hardware_wallet", "financial_record"}:
             vision_rule = build_vision_conflict_rule(topic)
-    rescue_result = rescue_images(
-        strict_result,
-        post_download_validator=context.get("prepare_hero"),
-        enabled=IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED,
-        limit=IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT,
-    )
-    summary.update(rescue_result.emergency_summary)
-    if ready:
-        return finish(ready)
-
+    # Live rescue uploads during validation. Check eligible shared media first,
+    # while retaining the fresh search evidence for conflicts and cooldowns.
     if not IMAGE_STOCK_LIBRARY_REUSE_ENABLED:
         summary['stock_library_status'] = 'disabled'
     elif IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0:
@@ -1694,6 +1686,16 @@ def _upload_v2_stock_route(
         summary['stock_library_status'] = library.status
         if library.selected:
             return finish(library.selected)
+
+    rescue_result = rescue_images(
+        strict_result,
+        post_download_validator=context.get('prepare_hero'),
+        enabled=IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED,
+        limit=IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT,
+    )
+    summary.update(rescue_result.emergency_summary)
+    if ready:
+        return finish(ready)
 
     summary['generation_blocked_reason'] = _stock_generation_blocker(strict_result, summary)
     generation_allowed = not summary['generation_blocked_reason']
@@ -2246,12 +2248,20 @@ class WordPressPublisher:
         with mysql.connector.connect(**WP_DB_CONFIG) as wp_conn:
             return wordpress_persistence.media_exists(wp_conn, external_id)
 
-    def validate_shared_stock(self, external_id: int, metadata: dict[str, Any]) -> bool:
-        '''Require a recorded checksum and recheck the attachment, credit and crop on retry.'''
+    def validate_shared_stock(
+        self, external_id: int, metadata: dict[str, Any], article: dict[str, Any],
+    ) -> bool:
+        '''Recheck relevance, cooldown, attachment, credit and crop before a pending post.'''
         from .stock_attachment import load_stock_attachment
 
         digest = metadata.get('prepared_sha256')
         if not isinstance(digest, str) or not re.fullmatch(r'[0-9a-f]{64}', digest):
+            return False
+        history = load_stock_history(self._same_wordpress_origin, article_correlation_id(article))
+        if history is None:
+            return False
+        if not saved_stock_eligible(history, external_id, metadata, article):
+            logger.info('[IMG-LIBRARY] retry_ineligible media_id=%s', external_id)
             return False
         return load_stock_attachment(external_id, metadata) is not None
 

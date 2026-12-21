@@ -7,7 +7,7 @@ import json
 import logging
 import re
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Literal
 from urllib.parse import urlsplit
@@ -21,7 +21,7 @@ from image_search.license_policy import ImageLicensePolicy
 from image_search.models import ImageCandidate, ImageSearchResult, StockRescueContext
 from image_search.photo_description import normalize_photo_description, photo_subject_from_tags
 from image_search.rescue_relevance import rescue_relevance_match
-from image_search.reuse import UsageIndex
+from image_search.reuse import UsageIndex, load_image_usage, load_recent_wp_image_usage
 from image_search.selection import group_ranked_candidates
 from image_search.subject_policy import article_correlation_id, subject_rejection_reason
 from repositories.publication import PublicationRepository
@@ -130,6 +130,7 @@ class _Photo:
     rank: int
     candidate: ImageCandidate
     metadata: dict[str, Any]
+    source_post_id: int | None
 
 
 def _photo(row: dict[str, Any], rank: int) -> _Photo | None:
@@ -175,7 +176,13 @@ def _photo(row: dict[str, Any], rank: int) -> _Photo | None:
     )
     if not candidate.width or not candidate.height or candidate.url_hash != meta.get('image_url_hash'):
         return None
-    return _Photo(row['wp_media_id'], rank, candidate, meta)
+    # A subsequent reuse is not the original post. Leave legacy provenance
+    # unknown when the first reference was not saved.
+    source_post = meta.get('stock_library_source_post_id') if meta.get('stock_library_reused') else row.get('wp_post_id')
+    return _Photo(
+        row['wp_media_id'], rank, candidate, meta,
+        source_post if type(source_post) is int and source_post > 0 else None,
+    )
 
 
 def _ranked(
@@ -254,6 +261,23 @@ def _ranked(
     return sorted(ranked, key=lambda p: (p.metadata['stock_relevance'] == 'thematic', -p.rank))
 
 
+def saved_stock_eligible(
+    history: StockHistory, media_id: int, metadata: dict[str, Any], article: dict[str, Any],
+) -> bool:
+    '''Reapply current library checks to the exact saved evidence before post creation.'''
+    # WordPress can already show another post while the application is still
+    # finalizing SEO. The usage journal records that post immediately after CREATE.
+    recent = UsageIndex(load_image_usage(), load_recent_wp_image_usage())
+    result = ImageSearchResult(
+        article_correlation_id=article_correlation_id(article), rescue_context=StockRescueContext(recent=recent),
+    )
+    # Keep the full history for transitive aliases. Only rank zero represents
+    # the pending selection, even if an older row has the same media ID.
+    pending = {'wp_media_id': media_id, 'wp_media_metadata_json': metadata}
+    snapshot = replace(history, rows=[pending, *history.rows])
+    return any(photo.rank == 0 for photo in _ranked(snapshot, article, result))
+
+
 def reuse_published_stock(
     article: dict[str, Any], result: ImageSearchResult, *, history: StockHistory | None,
     reject_crop: Callable[[bytes, dict[str, Any]], bool] | None = None,
@@ -287,11 +311,15 @@ def reuse_published_stock(
             credit_url=meta['source_page_url'], credit_name=meta['creator_name'],
             provider_asset_id=meta['asset_id'], openai_fallback_used=False,
         )
+        if photo.source_post_id is not None:
+            meta['stock_library_source_post_id'] = photo.source_post_id
         if reject_crop and reject_crop(crop, meta):
             continue
         logger.info(
-            '[IMG-LIBRARY] article=%s selected media_id=%s asset_key=%s relevance=%s',
+            '[IMG-LIBRARY] article=%s selected media_id=%s asset_key=%s relevance=%s '
+            'source_post_id=%s cooldown_days=%s',
             correlation, photo.media_id, photo.candidate.asset_key, meta['stock_relevance'],
+            photo.source_post_id or 'unknown', STOCK_IMAGE_REUSE_WINDOW_DAYS,
         )
         return StockLibraryResult('selected', (photo.media_id, meta))
     if len(choices) > _MAX_ATTACHMENT_CHECKS:

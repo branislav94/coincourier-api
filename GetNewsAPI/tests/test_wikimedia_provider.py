@@ -142,6 +142,7 @@ def openverse_candidate(*, foreign_id: str = "123", landing: str = "https://comm
 
 class WikimediaRequestTests(unittest.TestCase):
     def test_exact_bounded_request_and_descriptive_user_agent(self) -> None:
+        '''Request File namespace metadata without snippets or inferred search type.'''
         client = PayloadClient({"query": {"pages": [page()]}})
         provider = WikimediaProvider(client=client, per_page=500)
         items = provider.search("bitcoin etf liquidity")
@@ -149,17 +150,30 @@ class WikimediaRequestTests(unittest.TestCase):
         self.assertEqual(args, ("wikimedia", "bitcoin etf liquidity", WIKIMEDIA_SEARCH_URL))
         self.assertEqual(kwargs["params"], {
             "action": "query", "format": "json", "formatversion": 2, "generator": "search",
-            'errorformat': 'raw', 'gsrinfo': 'totalhits',
+            'errorformat': 'raw', 'gsrinfo': 'totalhits', 'gsrwhat': 'text', 'gsrprop': 'size',
             "gsrsearch": "bitcoin etf liquidity", "gsrnamespace": 6, "gsrlimit": 10,
             "prop": "imageinfo", "iiprop": "url|size|mime|canonicaltitle|extmetadata", "iilimit": 1,
             "iiextmetadatalanguage": "en", "iiextmetadatafilter": EXTMETADATA_FIELDS, "maxlag": 5,
         })
         self.assertEqual(kwargs['headers'], {'User-Agent': WIKIMEDIA_USER_AGENT, 'Accept': 'application/json'})
+        self.assertIs(kwargs['allow_redirects'], False)
         self.assertIn("CoinCourier", WIKIMEDIA_USER_AGENT)
         self.assertIn("GetNewsAPI", WIKIMEDIA_USER_AGENT)
         self.assertIn("https://github.com/branislav94/coincourier-api", WIKIMEDIA_USER_AGENT)
         self.assertEqual(items[0].asset_key, "wikimedia:123")
         self.assertEqual(provider.last_search_stats, {"raw": 1, "normalized": 1})
+
+    def test_normalized_terms_are_used_for_search_and_cache_identity(self) -> None:
+        '''Send NFC text to MediaWiki and never send a missing search term.'''
+        client = PayloadClient({'batchcomplete': True})
+        provider = WikimediaProvider(client=client)
+        provider.search('  cafe\u0301\t bitcoin  ')
+        args, options = client.calls[0]
+        self.assertEqual(args[1], 'café bitcoin')
+        self.assertEqual(options['params']['gsrsearch'], args[1])
+        with self.assertRaises(ProviderUnavailable):
+            provider.search(' \t ')
+        self.assertEqual(len(client.calls), 1)
 
     def test_subject_text_uses_visible_provider_description(self) -> None:
         """Keep the descriptive label and exclude link destinations and filenames."""
@@ -432,6 +446,91 @@ class WikimediaLiveCompatibilityTests(unittest.TestCase):
 
 
 class WikimediaRetryTests(unittest.TestCase):
+    def test_search_api_failure_or_partial_warning_retries_before_returning_stock(self) -> None:
+        '''Keep only the completed replacement response, even for a partially successful timeout.'''
+        hit = {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 1}, 'pages': [page(432)]}}
+        for code in ('cirrussearch-backend-error', 'cirrussearch-too-busy-error', 'search-error',
+                     'cirrussearch-timed-out'):
+            with self.subTest(code=code):
+                issue = {'module': 'query+search', 'code': code, 'key': code, 'params': ['private-query']}
+                if code == 'cirrussearch-timed-out':
+                    failure = {'batchcomplete': True, 'query': {'pages': [page(123)]},
+                               'warnings': [{'code': 'deprecation'}, issue]}
+                else:
+                    failure = {'errors': [issue]}
+                client, session, sleeper = self.client([failure, hit], headers=[{'Retry-After': '8'}, {}])
+                with self.assertLogs('image_search.providers.wikimedia', level='INFO') as logs:
+                    items = WikimediaProvider(client=client).search('ethereum wallet transfer')
+                self.assertEqual([item.asset_key for item in items], ['wikimedia:432'])
+                self.assertEqual(session.request.call_count, 2)
+                self.assertEqual(session.request.call_args_list[0], session.request.call_args_list[1])
+                sleeper.assert_called_once_with(8.0)
+                client._write_cache.assert_called_once()
+                self.assertEqual(client._write_cache.call_args.args[1], hit)
+                self.assertIn('payload_rejected=' + code, ' '.join(logs.output))
+                self.assertIn('search_recovered=True api_retries=1 raw=1 normalized=1', ' '.join(logs.output))
+                self.assertNotIn('private', ' '.join(logs.output))
+
+    def test_cached_pages_do_not_claim_another_provider_recovery(self) -> None:
+        '''Only a verified fresh response after an API retry can report recovery.'''
+        client, session, _ = self.client([{'error': {'code': 'maxlag'}}, {'batchcomplete': True}])
+        provider = WikimediaProvider(client=client)
+        with self.assertLogs('image_search.providers.wikimedia', level='INFO') as logs:
+            self.assertEqual(provider.search('bitcoin'), [])
+            client._read_cache.return_value = {'batchcomplete': True, 'query': {'pages': [page()]}}
+            self.assertEqual(len(provider.search('ethereum')), 1)
+        self.assertEqual(session.request.call_count, 2)
+        self.assertEqual(' '.join(logs.output).count('search_recovered=True'), 1)
+        self.assertEqual(' '.join(logs.output).count('search_complete=true'), 1)
+        self.assertIn('api_retries=1 raw=0 normalized=0', ' '.join(logs.output))
+
+    def test_persistent_cirrus_failure_blocks_generation_and_download(self) -> None:
+        '''Never count partial pages or temporary API errors as exhausted stock.'''
+        for failure in (
+            {'error': {'code': 'cirrussearch-too-busy-error', 'info': 'private-query'}},
+            {'batchcomplete': True, 'warnings': [{'code': 'cirrussearch-timed-out'}],
+             'query': {'pages': [page()]}},
+        ):
+            with self.subTest(keys=list(failure)):
+                client, session, sleeper = self.client([failure, failure])
+                downloader = StaticDownloader()
+                result = search_images(ARTICLE, providers=[WikimediaProvider(client=client)], downloader=downloader,
+                                       local_usage=[], recent_wp_usage=[])
+                self.assertIn('retry_exhausted=true', result.provider_failures['wikimedia'])
+                self.assertNotIn('private', result.provider_failures['wikimedia'])
+                self.assertFalse(result.generation_allowed)
+                self.assertFalse(result.all_available_providers_exhausted)
+                self.assertEqual(downloader.calls, [])
+                self.assertEqual(session.request.call_count, 2)
+                sleeper.assert_called_once_with(5.0)
+                client._write_cache.assert_not_called()
+
+    def test_permanent_or_ambiguous_api_failures_never_trigger_search_retry(self) -> None:
+        '''Reject mixed failures and redact all untrusted upstream strings.'''
+        busy = {'code': 'cirrussearch-too-busy-error'}
+        timeout = {'code': 'cirrussearch-timed-out'}
+        denied = {'code': 'readapidenied', 'params': ['private-auth']}
+        for payload, category in (
+            ({'errors': [denied], 'warnings': [timeout]}, 'readapidenied'),
+            ({'errors': [busy, denied]}, 'api_error'),
+            ({'error': busy, 'errors': [denied]}, 'api_error'),
+            ({'errors': [{'code': 'cirrussearch-parse-error'}]}, 'cirrussearch-parse-error'),
+            ({'errors': [{'code': 'internal_api_error_private-class'}]}, 'internal_api_error'),
+            ({'errors': [{'code': ['private']}]}, 'api_error'),
+            ({'warnings': [timeout, {'code': 'private'}]}, 'unexpected_warning'),
+            ({'warnings': None, 'batchcomplete': True}, 'unexpected_warning'),
+        ):
+            with self.subTest(category=category):
+                client, session, sleeper = self.client([payload])
+                with self.assertLogs('image_search.providers.wikimedia', level='WARNING') as logs:
+                    with self.assertRaises(ProviderUnavailable) as caught:
+                        WikimediaProvider(client=client).search('bitcoin')
+                self.assertIn('payload_rejected=' + category, ' '.join(logs.output))
+                self.assertNotIn('private', ' '.join(logs.output) + str(caught.exception))
+                self.assertEqual(session.request.call_count, 1)
+                sleeper.assert_not_called()
+                client._write_cache.assert_not_called()
+
     def test_completed_zero_hits_allow_the_next_query_to_find_eligible_stock(self) -> None:
         '''A provider must remain available after a legitimate empty first query.'''
         empty = {'batchcomplete': True, 'query': {'searchinfo': {'totalhits': 0}}}

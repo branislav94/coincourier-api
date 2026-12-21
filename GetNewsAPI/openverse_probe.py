@@ -42,6 +42,8 @@ class _DiagnosticSession:
         self.last: dict[str, Any] = {}
 
     def request(self, *args: Any, **kwargs: Any) -> Any:
+        '''Clear the last response before each phase so a failed GET never inherits a POST 200.'''
+        self.last = {}
         response = self.session.request(*args, **kwargs)
         self.last = {
             "http_status": int(response.status_code),
@@ -66,30 +68,39 @@ def run_probes(
                 if identify:
                     record["request_identification"] = "product"
                 transport.last = {}
-                if operation == "oauth" and not OPENVERSE_CLIENT_ID and not OPENVERSE_CLIENT_SECRET:
+                oauth = operation in ('oauth', 'authenticated')
+                if oauth and not OPENVERSE_CLIENT_ID and not OPENVERSE_CLIENT_SECRET:
                     records.append({**record, "outcome": "skipped", "reason": "missing_credentials"})
                     continue
                 if operation == "bearer" and not OPENVERSE_ACCESS_TOKEN:
                     records.append({**record, "outcome": "skipped", "reason": "missing_access_token"})
                     continue
                 try:
-                    # A single uncached request per operation: no token/cache
-                    # persistence, automatic egress failover or repeated probing.
+                    # One uncached request per phase with no automatic failover.
                     client = CachedHttpClient(session=transport, cache_hours=0, max_retries=0)
                     provider = OpenverseProvider(
                         client=client, enabled=True, per_page=1, identify=identify,
-                        client_id=OPENVERSE_CLIENT_ID if operation == "oauth" else None,
-                        client_secret=OPENVERSE_CLIENT_SECRET if operation == "oauth" else None,
+                        client_id=OPENVERSE_CLIENT_ID if oauth else None,
+                        client_secret=OPENVERSE_CLIENT_SECRET if oauth else None,
                         access_token=OPENVERSE_ACCESS_TOKEN if operation == "bearer" else None,
                         api_base_url=OFFICIAL_API_BASE_URL if selected_path == "direct" else OPENVERSE_API_BASE_URL,
                         token_url=OFFICIAL_TOKEN_URL if selected_path == "direct" else OPENVERSE_TOKEN_URL,
                         https_proxy="" if selected_path == "direct" else OPENVERSE_HTTPS_PROXY,
                     )
-                    if operation == "oauth":
+                    if oauth:
+                        record.update(phase='oauth', token_received=False)
                         headers = provider._headers()
-                        record["token_received"] = bool(headers.get("Authorization"))
-                    else:
-                        items = provider.search(query)
+                        if not headers.get('Authorization'):
+                            raise ProviderUnavailable('openverse', 'authentication_failed')
+                        record['token_received'] = True
+                    if operation != 'oauth':
+                        if operation == 'authenticated':
+                            record.update(phase='search', oauth_status=transport.last.get('http_status'))
+                            transport.last = {}
+                            # Use this grant exactly once, even for a 401. No second POST or query.
+                            items = provider._fetch(query, headers)
+                        else:
+                            items = provider.search(query)
                         record["result_count"] = provider.last_search_stats["raw"]
                         record["normalized_count"] = len(items)
                     record.update(transport.last)
@@ -116,7 +127,10 @@ def run_probes(
 def main(argv: list[str] | None = None) -> int:
     parser = _SafeArgumentParser(description="Read-only Openverse probes with sanitized JSON output.")
     parser.add_argument("--path", choices=("direct", "configured", "both"), default="direct")
-    parser.add_argument("--mode", choices=("anonymous", "oauth", "bearer", "all"), default="anonymous")
+    parser.add_argument(
+        '--mode', choices=('anonymous', 'oauth', 'bearer', 'authenticated', 'all'), default='anonymous',
+        help='authenticated issues one token then searches once. all runs the three independent probes.',
+    )
     parser.add_argument("--query", default="bitcoin")
     parser.add_argument(
         "--identify", action="store_true",

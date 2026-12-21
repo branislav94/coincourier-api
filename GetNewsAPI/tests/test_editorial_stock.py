@@ -138,7 +138,8 @@ class EditorialStockTests(unittest.TestCase):
         ):
             article = {'title': title}
             for caption, grade in (
-                ('Bitcoin coin', 'direct'), ('Cryptocurrency coins', 'thematic'),
+                ('Bitcoin coin', 'direct'), ('Cryptocurrency coin', 'thematic'),
+                ('Cryptocurrency coins', 'relevance_no_subject_match'),
                 ('A bird in a forest', 'relevance_no_subject_match'),
                 ('Japan skyline at dusk', 'relevance_no_subject_match'),
                 ('Ethereum coin', 'relevance_no_subject_match'),

@@ -364,7 +364,7 @@ class PublishingService:
         shared = media_id is not None and metadata.get('stock_library_reused') is True
         if media_id is not None:
             valid = (
-                self.publisher.validate_shared_stock(media_id, metadata)
+                self.publisher.validate_shared_stock(media_id, metadata, row)
                 if shared else self.publisher.external_media_exists(media_id)
             )
             if valid:

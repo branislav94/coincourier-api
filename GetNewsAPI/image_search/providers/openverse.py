@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import logging
 import time
-from dataclasses import dataclass
+from _thread import LockType
+from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -33,11 +35,22 @@ IDENTIFICATION_HEADERS = {
 }
 
 
+@dataclass(frozen=True, repr=False)
+class _Grant:
+    '''One in-memory grant bound to its credentials and approved endpoints.'''
+
+    scope: tuple[str, ...]
+    token: str
+    renew_at: float
+
+
 @dataclass
 class OpenverseCooldown:
-    '''Suppress repeated requests on a denied route within the same pipeline process.'''
+    '''Per-worker request limits and a single short-lived OAuth grant.'''
 
     blocked_until: float = 0.0
+    grant: _Grant | None = field(default=None, repr=False)
+    lock: LockType = field(default_factory=Lock, repr=False)
 
 
 def _validated_endpoint(value: str, *, proxy: bool = False) -> str:
@@ -70,6 +83,7 @@ def _authentication_failure(error: ProviderUnavailable) -> ProviderUnavailable:
         "openverse", reason, status_code=error.status_code,
         retry_exhausted=error.retry_exhausted, content_type=error.content_type,
         server_cloudflare=error.server_cloudflare, cf_ray_present=error.cf_ray_present,
+        cf_challenge=error.cf_challenge,
     )
 
 
@@ -136,17 +150,18 @@ class OpenverseProvider(ImageSearchProvider):
         threshold: float = OPENVERSE_MIN_SCORE,
     ) -> None:
         self.client = client or CachedHttpClient()
-        self.client_id = client_id
-        self.client_secret = client_secret
+        self._oauth_configured = bool(client_id or client_secret)
+        self.client_id = (client_id or '').strip()
+        self.client_secret = (client_secret or '').strip()
         self.enabled = enabled
         access_limit = 50 if access_token or client_id else 20
         self.per_page = max(1, min(per_page, IMAGE_SEARCH_RESULTS_PER_QUERY, access_limit))
         self._identification = dict(IDENTIFICATION_HEADERS) if identify else {}
         self._cooldown = cooldown or OpenverseCooldown()
         self.candidate_threshold = threshold
-        self._access_token: str | None = None
         self._configured_access_token = access_token
-        self._authentication_attempted = False
+        self._reused_grant = False
+        self._phase = 'oauth'
         self._authentication_failure: ProviderUnavailable | None = None
         self._configuration_failure: ProviderUnavailable | None = None
         self.api_base_url = ""
@@ -165,21 +180,36 @@ class OpenverseProvider(ImageSearchProvider):
             self._configuration_failure = exc
 
     def _headers(self) -> dict[str, str]:
+        '''Serialize acquisition across articles without sharing sessions or caching secrets on disk.'''
         if self._configuration_failure is not None:
             raise self._configuration_failure
         if self._authentication_failure is not None:
             raise self._authentication_failure
-        if self._authentication_attempted:
-            return {"Authorization": f"Bearer {self._access_token}"} if self._access_token else {}
-        self._authentication_attempted = True
+        self._phase = 'oauth'
+        self._reused_grant = False
+        if self._configured_access_token:
+            return {'Authorization': 'Bearer ' + self._valid_token(self._configured_access_token)}
+        if not self._oauth_configured:
+            return {}
+        if not self.client_id or not self.client_secret:
+            raise ProviderUnavailable(self.provider_name, 'authentication_failed')
+        scope = (self.client_id, self.client_secret, self.token_url, self.search_url, self.request_proxies['https'])
+        with self._cooldown.lock:
+            now = time.monotonic()
+            if now < self._cooldown.blocked_until:
+                raise ProviderUnavailable(self.provider_name, 'edge_access_denied')
+            grant = self._cooldown.grant
+            if grant and grant.scope == scope and grant.renew_at > now:
+                self._reused_grant = True
+            else:
+                self._cooldown.grant = None
+                grant = self._request_grant(scope, now)
+                self._cooldown.grant = grant
+            return {'Authorization': 'Bearer ' + grant.token}
+
+    def _request_grant(self, scope: tuple[str, ...], now: float) -> _Grant:
+        '''Renew before expiry. Limit reuse when a server omits its token lifetime.'''
         try:
-            if self._configured_access_token:
-                self._access_token = self._valid_token(self._configured_access_token)
-                return {"Authorization": f"Bearer {self._access_token}"}
-            if not self.client_id and not self.client_secret:
-                return {}
-            if not self.client_id or not self.client_secret:
-                raise ProviderUnavailable(self.provider_name, "authentication_failed")
             payload = self.client.post_json(
                 self.provider_name,
                 self.token_url,
@@ -195,15 +225,20 @@ class OpenverseProvider(ImageSearchProvider):
             )
             if "error" in payload or "errors" in payload:
                 raise ProviderUnavailable(self.provider_name, "authentication_failed")
-            self._access_token = self._valid_token(payload.get("access_token"))
+            token = self._valid_token(payload.get('access_token'))
+            ttl = payload.get('expires_in', 300)
+            if isinstance(ttl, str) and ttl.isascii() and ttl.isdigit() and len(ttl) <= 10:
+                ttl = int(ttl)
+            if type(ttl) is not int or ttl <= 0 or str(payload.get('token_type', 'Bearer')).lower() != 'bearer':
+                raise ProviderUnavailable(self.provider_name, 'authentication_failed')
+            lifetime = min(ttl, 86400)
+            return _Grant(scope, token, now + lifetime - min(60, lifetime / 10))
         except ProviderUnavailable as exc:
             if exc.reason == 'edge_access_denied':
-                # A transport denial does not permanently invalidate the credentials.
-                self._authentication_attempted = False
+                self._cooldown.blocked_until = time.monotonic() + 120
                 raise
             self._authentication_failure = _authentication_failure(exc)
             raise self._authentication_failure from None
-        return {"Authorization": f"Bearer {self._access_token}"}
 
     @staticmethod
     def _valid_token(value: Any) -> str:
@@ -224,31 +259,66 @@ class OpenverseProvider(ImageSearchProvider):
         try:
             return self._search(query)
         except ProviderUnavailable as exc:
-            if exc.reason == 'edge_access_denied':
+            if exc.reason == 'edge_access_denied' and exc.status_code is not None:
                 self._cooldown.blocked_until = time.monotonic() + 120
-                logger.warning('[IMG-V2] provider=openverse edge_cooldown_seconds=120 phase=%s',
-                               'search' if self._authentication_attempted else 'oauth')
+                logger.warning('[IMG-V2] provider=openverse edge_cooldown_seconds=120 phase=%s cf_challenge=%s',
+                               self._phase, exc.cf_challenge)
             raise
 
     def _search(self, query: str) -> list[ImageCandidate]:
-        '''Fetch one bounded result set without changing the injected session.'''
+        '''Retry only a stale, previously reused OAuth grant, once, on a search 401.'''
+        for attempt in range(2):
+            headers = self._headers()
+            self._phase = 'search'
+            try:
+                return self._fetch(query, headers)
+            except ProviderUnavailable as exc:
+                if exc.reason != 'http_error' or exc.status_code != 401 or self._configured_access_token or not headers:
+                    raise
+                with self._cooldown.lock:
+                    grant = self._cooldown.grant
+                    if grant and headers.get('Authorization') == 'Bearer ' + grant.token:
+                        self._cooldown.grant = None
+                if attempt or not self._reused_grant:
+                    self._authentication_failure = _authentication_failure(exc)
+                    raise self._authentication_failure from None
+                logger.info('[IMG-V2] provider=openverse phase=search status=401 oauth_refresh=true')
+        raise ProviderUnavailable(self.provider_name, 'authentication_failed')
+
+    @classmethod
+    def _valid_search(cls, payload: dict[str, Any]) -> bool:
+        '''An incomplete first page cannot confirm stock exhaustion.'''
+        if not cls.valid_result_list(payload, 'results'):
+            return False
+        if 'result_count' not in payload:
+            return True
+        count = payload['result_count']
+        results = payload['results']
+        return type(count) is int and count >= len(results) and bool(results) == bool(count)
+
+    def _fetch(self, query: str, headers: dict[str, str]) -> list[ImageCandidate]:
+        '''Only a validated network result confirms connectivity to the search endpoint.'''
         data = self.client.get_json(
             self.provider_name,
             query,
             self.search_url,
-            headers={**self._identification, **self._headers()},
+            headers={**self._identification, **headers},
             params={
                 "q": query,
                 "page_size": self.per_page,
                 "license": "cc0,pdm,by",
                 "mature": "false",
             },
-            payload_validator=lambda payload: self.valid_result_list(payload, "results"),
+            payload_validator=self._valid_search,
             proxies=self.request_proxies,
             classify_edge_denials=True,
             allow_redirects=False,
         )
-        return self.normalize_results(data["results"], query)
+        candidates = self.normalize_results(data['results'], query)
+        if getattr(self.client, 'last_cache_hit', None) is False:
+            logger.info('[IMG-V2] provider=openverse search_complete=true authenticated=%s raw=%d normalized=%d',
+                        bool(headers), len(data['results']), len(candidates))
+        return candidates
 
     def normalize_candidate(self, raw: dict[str, Any], query: str, provider_rank: int) -> ImageCandidate | None:
         image_url = raw.get("url") or raw.get("thumbnail")

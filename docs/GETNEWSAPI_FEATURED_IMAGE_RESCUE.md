@@ -3,8 +3,9 @@
 ## Emergency stock phase
 
 V2 hybrid/stock routing first searches for fresh stock at the configured
-provider thresholds. If strict selection cannot supply usable featured media,
-the publisher tries stock already collected by search. The existing V1
+provider thresholds. On a strict miss, the publisher checks eligible WordPress
+attachments when reuse is enabled. If none passes, emergency rescue tries
+fresh stock already collected by search. The existing V1
 subject mode also checks for a conflicting foreground asset. Explicit
 source-only and generated-only routes retain their existing behavior.
 
@@ -39,8 +40,15 @@ that depicts a wallet. The generated prompt uses fixed event descriptions
 before article tags. These checks rely on provider descriptions. Review
 the actual crops for unmentioned tickers, logos and other contradictions.
 
-A single-asset story rejects two coequal competing assets. Stock screens
-described as displaying market quotes may show stale prices and are excluded.
+A single-asset story rejects competing coins, unnamed coin collections and
+assorted tokens, even when a tag names the target. A competing coin listed
+after the main subject also disqualifies an ambiguous photo. A stack of identified ETH
+coins can illustrate an Ethereum wallet transfer. A trading app cannot.
+Trading displays need a market story and a matching instrument for a named
+asset. Stock screens described as displaying market quotes may show stale
+prices and are excluded. Check both the provider description and public alt.
+A competing asset in the Pexels or Pixabay photo slug also rules out the
+photo. A matching slug alone provides no evidence of relevance.
 A story about tokenized stocks needs the named project or an illustration
 of the instrument. A generic blockchain globe is insufficient. The final
 search for these stories uses `tokenized stocks`.
@@ -151,8 +159,10 @@ before uploading stock or attempting paid generation.
 Recent IDs, aliases, and matching files remain excluded from the library.
 The most recent use of a shared attachment resets the cooldown, including
 when the latest row has lost its credit metadata. A provider rediscovering
-a known older photo cannot create a second attachment. If fresh selection
-and rescue fail, the publisher checks the eligible older library entries.
+a known older photo cannot create a second attachment. Before using a saved
+shared ID, a pending post rechecks current relevance, published history,
+local usage and recent WordPress attachments. A failed eligibility check
+logs `retry_ineligible` and triggers a new selection.
 
 Only enabled Pexels and Pixabay sources qualify. Original featured-media
 metadata must support the license, attribution and relevance to the new
@@ -164,9 +174,9 @@ The publisher verifies up to three attachments with read-only requests to
 the exact configured WordPress origin. Eligible Vision checks log
 `route=library`. On success the new post uses the existing media ID. The
 publisher leaves the original attachment, credits and media publication key
-intact. Compare `[IMG-LIBRARY] selected media_id` with the original
-WordPress attachment and the published post’s featured media. Only count
-reuse when the IDs and credit match and `stock_library_reused=True`.
+intact. Check the `[IMG-LIBRARY]` selection’s `source_post_id` (when known),
+`media_id` and `cooldown_days`. Count reuse only when the original and new
+posts share the same media ID and credit and `stock_library_reused=True`.
 
 Older rows record the provider download hash only. For these, the first
 reuse checks the WordPress attachment, description, credit and actual JPEG
@@ -180,11 +190,11 @@ generation, including when the image is optional.
 
 1. `stock_search_exhausted=True` confirms that providers completed search
    and the strict download budget left no untried candidates.
-2. `emergency_exhausted=True` confirms rescue was enabled with a positive
-   limit and exhausted the eligible pool. Completion alone is insufficient.
-3. `stock_library_status=exhausted` confirms that the bounded WordPress
+2. `stock_library_status=exhausted` confirms that the bounded WordPress
    history check found no usable attachment. Unverified attachments, an
    incomplete check, a disabled library or a database failure block generation.
+3. `emergency_exhausted=True` confirms rescue was enabled with a positive
+   limit and exhausted the eligible pool. Completion alone is insufficient.
 
 The publisher can still select safe stock after a provider error. It cannot
 authorize paid generation on that error, even if a legacy override is set.
@@ -226,7 +236,7 @@ Retain `IMAGE_SEARCH_ENGINE=v2`, provider order
 `IMAGE_GENERATION_ON_PROVIDER_ERROR=false`, with all current thresholds, models,
 dimensions, license rules and reuse settings. Restart through the existing DEV
 release process after the approved code/config update. Capture the correlated
-strict provider summaries, `[IMG-RESCUE]`, `[IMG-LIBRARY]` and
+strict provider summaries, `[IMG-LIBRARY]`, `[IMG-RESCUE]` and
 `[IMG-V2] image_terminal` for each article. For reused media, compare the
 new post's `featured_media` with the original media ID and verify unchanged
 credits and publication key. Require `generation_attempts=none` whenever
@@ -245,7 +255,7 @@ For each slot verify the execution target, final pipeline counts, publication
 IDs, retries, Fetch, Embedding Ingest and Embedding Worker health. Review each
 DEV listing and post against the headline, lead, displayed image, alt and
 credit. Count direct, thematic, weak and misleading results separately.
-Check strict, rescue, library and generation paths against the terminal logs.
+Check strict, library, rescue and generation paths against the terminal logs.
 Keep Vision in stock shadow mode with a 100-unit limit on DEV only. Record
 decisions, evidence, status, errors, units, abstentions and budget skips.
 Only a completed check can provide visual evidence.

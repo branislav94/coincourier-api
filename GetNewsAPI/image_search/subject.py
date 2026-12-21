@@ -25,6 +25,8 @@ _ASSET_ALIASES = {
     'bnb': {'bnb'},
     'dogecoin': {'dogecoin', 'doge'},
     'litecoin': {'litecoin', 'ltc'},
+    'monero': {'monero', 'xmr'},
+    'zcash': {'zcash', 'zec'},
     'chainlink': {'chainlink'},
     'chainflip': {'chainflip'},
     'avalanche': {'avax'},

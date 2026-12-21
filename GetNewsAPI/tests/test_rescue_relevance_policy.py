@@ -11,7 +11,101 @@ from image_search.selection import search_images
 from GetNewsAPI.tests.test_emergency_stock_rescue import StaticDownloader, StaticProvider, candidate, image
 
 
+_WALLET_TRANSFER = {
+    'title': 'Ethereum Wallet Moves 100000 ETH After Six Years Dormant',
+    'lead': 'A previously inactive Ethereum wallet transferred 100000 ETH to 20 newly created addresses.',
+}
+_COIN_COLLECTION = (
+    'A collection of cryptocurrency coins and a smartphone displaying a digital trading platform.'
+)
+
+
 class RescueRelevanceEvidenceTests(unittest.TestCase):
+    def test_conflicting_photo_slugs_veto_even_a_focused_caption(self) -> None:
+        '''Use provider photo paths to disqualify mixed stock under a short or inaccurate caption.'''
+        for provider, source in (
+            ('pexels', 'https://www.pexels.com/photo/ethereum-bitcoin-11279906/?ref=eth'),
+            ('pixabay', 'https://pixabay.com/photos/eth-and-xmr-12345/'),
+        ):
+            with self.subTest(provider=provider):
+                item = candidate(provider)
+                item.source_page_url = source
+                item.subject_text = 'A gold Ethereum coin'
+                self.assertEqual(rescue_relevance_match(item, _WALLET_TRANSFER), 'relevance_no_subject_match')
+
+    def test_matching_photo_slugs_never_supply_positive_evidence(self) -> None:
+        '''Ignore query parameters and require a descriptive match for every accepted photo.'''
+        for provider, source in (
+            ('pexels', 'https://www.pexels.com/photo/gold-ethereum-coin-12345/?query=bitcoin'),
+            ('pixabay', 'https://pixabay.com/photos/ethereum-coin-12345/'),
+        ):
+            with self.subTest(provider=provider):
+                item = candidate(provider)
+                item.source_page_url = source
+                item.subject_text = 'A gold Ethereum coin'
+                self.assertEqual(rescue_relevance_match(item, _WALLET_TRANSFER), 'direct')
+                item.subject_text = 'A field of tulips'
+                self.assertEqual(rescue_relevance_match(item, _WALLET_TRANSFER), 'relevance_no_subject_match')
+
+    def test_blank_provider_copy_cannot_hide_a_conflicting_alt(self) -> None:
+        '''Distinguish a missing description from an alias with negative public evidence.'''
+        item = candidate('pexels')
+        self.assertEqual(rescue_relevance_match(item, _WALLET_TRANSFER), 'relevance_no_description')
+        item.photo_description = _COIN_COLLECTION
+        self.assertEqual(rescue_relevance_match(item, _WALLET_TRANSFER), 'relevance_no_subject_match')
+
+    def test_mixed_assets_or_trading_displays_cannot_pass_either_caption(self) -> None:
+        '''Reject competing assets before a named logo, a matching tag or a thematic fallback can win.'''
+        for caption in (
+            _COIN_COLLECTION,
+            'An assortment of crypto coins, Ethereum',
+            'Ethereum coin surrounded by assorted cryptocurrencies',
+            'Ethereum logo with various tokens',
+            'Ethereum logo with a pile of cryptocurrency coins',
+            'Ethereum coin among other digital assets',
+            'Ethereum coin and other cryptocurrency',
+            'Ethereum logo surrounded by assorted crypto',
+            'Ethereum coin and an assortment of crypto',
+            'Ethereum logo with a mix of crypto on the desk',
+            'Ethereum coin with various cryptocurrencies in the background',
+            'Ethereum coins beside XMR and ZEC',
+            'Ethereum coins, Monero, Zcash',
+            'Ethereum coin, XMR, ZEC',
+            'Ethereum coin, BTC',
+            'Ethereum coin, flanked by Monero and Zcash',
+            'Ethereum coin on a smartphone displaying a digital trading platform',
+            'A hand holding a phone with a cryptocurrency trading app',
+            'Smartphone displaying a cryptocurrency exchange',
+        ):
+            for raw, alt in ((caption, 'Ethereum coin'), ('ETH coin', caption)):
+                with self.subTest(raw=raw, alt=alt):
+                    item = candidate('pexels')
+                    item.subject_text, item.photo_description = raw, alt
+                    self.assertEqual(rescue_relevance_match(item, _WALLET_TRANSFER), 'relevance_no_subject_match')
+
+    def test_multi_asset_evidence_respects_story_focus(self) -> None:
+        '''Preserve focused stacks, explicit comparisons and illustrations for the general market.'''
+        for article, caption, grade in (
+            (_WALLET_TRANSFER, 'A stack of Ethereum coins', 'direct'),
+            (_WALLET_TRANSFER, 'Ethereum coin beside different crypto wallets', 'direct'),
+            (_WALLET_TRANSFER, 'Ethereum logo on a different cryptocurrency wallet', 'direct'),
+            (_WALLET_TRANSFER, 'Blockchain network diagram', 'thematic'),
+            ({'title': 'Ethereum vs Monero'}, 'Ethereum and XMR coins', 'direct'),
+            ({'title': 'Cryptocurrency market update'}, _COIN_COLLECTION, 'thematic'),
+            ({'title': 'Crypto holdings shift', 'lead': 'A wallet transferred ETH.'},
+             'Cryptocurrency coins', 'relevance_no_subject_match'),
+            ({'title': 'ETH price forecast'}, 'Cryptocurrency trading screen', 'relevance_no_subject_match'),
+            ({'title': 'ETH price forecast'}, 'Ethereum coin beside a trading app', 'relevance_no_subject_match'),
+            ({'title': 'Ethereum price forecast'}, 'ETH/USDT trading screen', 'direct'),
+            ({'title': 'ETH custody update', 'lead': 'Bitcoin dropped below $60,000.'},
+             'Candlestick chart', 'relevance_no_subject_match'),
+            ({'title': 'SOL token holdings grow'}, 'Multiple digital currencies, SOL', 'relevance_no_subject_match'),
+        ):
+            with self.subTest(article=article, caption=caption):
+                item = candidate('pexels')
+                item.subject_text = caption
+                self.assertEqual(rescue_relevance_match(item, article), grade)
+
     def test_crypto_topic_uses_the_headline_or_opening_news_facts(self) -> None:
         '''An actual crypto story qualifies independently of SEO and category fields.'''
         for title, lead, expected in (
@@ -40,12 +134,12 @@ class RescueRelevanceEvidenceTests(unittest.TestCase):
             ('Bitcoin adoption expands', 'A Bitcoin ATM inside a convenience store', 'direct'),
             ('XRP adoption expands', 'A Bitcoin ATM inside a convenience store', 'relevance_no_subject_match'),
             ('Bitcoin adoption expands', 'A smartphone showing a Bitcoin balance', 'direct'),
-            ('XRP fundraising expands', 'A cryptocurrency exchange on a mobile phone', 'thematic'),
+            ('XRP fundraising expands', 'A cryptocurrency exchange on a mobile phone', 'relevance_no_subject_match'),
             ('Ethereum project expands', 'Gold Bitcoin coin', 'relevance_no_subject_match'),
             ('Solana validators vote on upgrade', 'A hand holding Bitcoin', 'relevance_no_subject_match'),
             ('Ethereum project expands', 'A pile of shiny Bitcoins', 'relevance_no_subject_match'),
             ('Ethereum project expands', 'Several Bitcoins on a desk', 'relevance_no_subject_match'),
-            ('Ethereum project expands', 'A pile of assorted cryptocurrencies', 'thematic'),
+            ('Ethereum project expands', 'A pile of assorted cryptocurrencies', 'relevance_no_subject_match'),
             ('Ethereum project expands', 'Close-up of a physical Bitcoin', 'relevance_no_subject_match'),
             ('Ethereum project expands', 'Bitcoin on a circuit board', 'relevance_no_subject_match'),
             ('Ethereum project expands', 'Blockchain network diagram', 'thematic'),
@@ -147,6 +241,40 @@ class RescueRelevanceEvidenceTests(unittest.TestCase):
 
 
 class RescueRelevanceBudgetTests(unittest.TestCase):
+    def test_7917_collection_and_alias_do_not_spend_rescue_budget(self) -> None:
+        '''Replay Pexels 11279906 in shadow mode and keep the download for an ETH-only photo.'''
+        mixed = candidate('pexels', '11279906', score=0.385)
+        mixed.subject_text = mixed.photo_description = _COIN_COLLECTION
+        alias = candidate('pexels', 'also-mixed', score=0.95, canonical=mixed.canonical_source)
+        alias.subject_text = 'A physical Ethereum coin'
+        focused = candidate('pexels', 'fresh', score=0.30)
+        focused.subject_text = 'A stack of Ethereum coins'
+        loader = StaticDownloader()
+        with (
+            patch('image_search.selection.score_candidate', side_effect=lambda item, _: item),
+            patch('image_search.selection.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True),
+            patch('image_search.emergency.IMAGE_EMERGENCY_STOCK_RESCUE_REQUIRE_RELEVANCE', True),
+            patch('image_search.selection.STOCK_IMAGE_SUBJECT_MODE', 'shadow'),
+            patch('image_search.emergency.STOCK_IMAGE_SUBJECT_MODE', 'shadow'),
+        ):
+            only_mixed = search_images(
+                _WALLET_TRANSFER, providers=[StaticProvider('pexels', [mixed])],
+                downloader=loader, local_usage=[], recent_wp_usage=[],
+            )
+            self.assertIsNone(only_mixed.candidate)
+            self.assertIsNone(rescue_images(only_mixed, limit=1).candidate)
+            self.assertFalse(loader.calls)
+            strict = search_images(
+                _WALLET_TRANSFER, providers=[StaticProvider('pexels', [alias, mixed, focused])],
+                downloader=loader, local_usage=[], recent_wp_usage=[],
+            )
+            self.assertIsNone(strict.candidate)
+            result = rescue_images(strict, limit=1)
+        self.assertIs(result.candidate, focused)
+        self.assertEqual(loader.calls, [('pexels', focused.usable_url)])
+        self.assertEqual(result.emergency_summary['emergency_attempts'], 1)
+        self.assertEqual(focused.metadata['stock_relevance'], 'direct')
+
     def strict_search(self, items, loader, *, local_usage=()):
         with (
             patch("image_search.selection.score_candidate", side_effect=lambda item, _: item),
