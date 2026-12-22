@@ -54,6 +54,10 @@ _SUBJECT_BREAK = re.compile(
     r'[,;.!?#|]|\s+(?:and|on|beside|next to|in front of|against|with|alongside|surrounded by|in the foreground)\s+', re.I,
 )
 _PROJECT_MARK = re.compile(r'\b(solana|sol|cardano|ada|polkadot|avax)\s+(?:logos?|symbols?|emblems?)\b', re.I)
+# Stock captions often call XRP a Ripple coin. The company name alone is ambiguous.
+_RIPPLE_COIN = re.compile(
+    r'\bripple[ -](?:(?:crypto(?:currency)?|digital[ -]currency)[ -])?(?:coins?|tokens?)\b', re.I,
+)
 _PROJECT_DEPICTION = re.compile(r'\b(?:coins?|tokens?|staking|mainnet|on[ -]chain)\b', re.I)
 _VISUAL_NOUN = (
     r'(?:coins?|tokens?|logos?|emblems?|symbols?|illustrations?|diagrams?|networks?|'
@@ -171,6 +175,8 @@ def _named_assets(text: str, *, article: bool = False) -> set[str]:
     '''Resolve ambiguous project labels only when the surrounding text establishes their crypto sense.'''
     text = _TRADING_PAIR.sub(lambda pair: pair[1].upper() + ' token', text)
     assets = _assets(re.sub(r'\bbitcoins\b', 'bitcoin', text, flags=re.I))
+    if not article and _RIPPLE_COIN.search(text):
+        assets.add('xrp')
     qualified = _CRYPTO.search(text) or _PROJECT_DEPICTION.search(text) or (assets and _ASSET_COMPARISON.search(text))
     for mark in _PROJECT_MARK.finditer(text):
         name = mark[1].lower()

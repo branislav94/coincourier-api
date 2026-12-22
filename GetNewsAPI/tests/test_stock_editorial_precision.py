@@ -1,4 +1,4 @@
-'''Replay the three DEV image mismatches observed on December 20.'''
+'''Replay DEV image mismatches using provider evidence and the published subjects.'''
 
 from __future__ import annotations
 
@@ -7,7 +7,7 @@ import unittest
 from image_search.models import ImageCandidate, ImageSearchResult
 from image_search.photo_description import photo_subject_from_tags
 from image_search.rescue_relevance import rescue_relevance_match
-from image_search.topic_relevance import primary_story_assets
+from image_search.topic_relevance import depicted_assets, primary_story_assets
 from publishing.wordpress.stock_library import _ranked
 
 from . import test_rescue_relevance_publishing as fixtures
@@ -15,8 +15,12 @@ from .test_stock_library import _history, _row
 from .test_stock_subject_selection import pexels_photo, pixabay_hit
 
 
-# Provider IDs, public alt text, source slugs and article subjects are from DEV.
-# Pixabay tag lists are reconstructed from those slugs. Replacements are synthetic.
+# Provider IDs, public alt text and article subjects are from DEV.
+# Leads are shortened, Pixabay tags reconstructed and replacements synthetic.
+_RIPPLE_ALT = (
+    'A close-up view of a hand holding a Ripple cryptocurrency coin with a blurred computer in the background.'
+)
+_SOLANA_TITLE = 'Particula Rates 12 Solana Tokenized Funds AAA to BBB+'
 _CASES = (
     (
         7881, 'Tornado Cash ETH Pools Record 22,898 ETH Outflow After Drake Webinar',
@@ -33,6 +37,11 @@ _CASES = (
         7905, 'Solana Reports $1.8 Billion Tokenized Equity Volume in November Week',
         'Solana recorded $1.8 billion in tokenized-equity spot volume during one week.',
         'pixabay', 3537389, 'blockchain, globe, network', 'Solana logo on a computer screen',
+    ),
+    (
+        7968, _SOLANA_TITLE,
+        'Particula rated twelve tokenized funds on Solana.',
+        'pexels', 6780914, _RIPPLE_ALT, 'Solana cryptocurrency coin',
     ),
 )
 
@@ -74,6 +83,49 @@ class StockEditorialPrecisionTests(unittest.TestCase):
                     ImageSearchResult(),
                 )
                 self.assertEqual([item.media_id for item in ranked], [99201])
+
+    def test_ripple_coin_alone_cannot_survive_as_thematic_stock(self) -> None:
+        '''Remove the better candidate so ranking cannot mask an unsafe fallback.'''
+        fixture = fixtures.EmergencyRescueRelevancePublicationTests()
+        for score in (0.99, 0.60):
+            with self.subTest(score=score):
+                result = fixture.publish_fixture(
+                    fixtures.identity_review_article(7968, _SOLANA_TITLE, 'Particula rated funds on Solana.'),
+                    photos=(pexels_photo(6780914, _RIPPLE_ALT),), scores={'pexels:6780914': score},
+                    generated=True,
+                )
+                self.assertEqual(result.downloads, [])
+                self.assertFalse(result.metadata['strict_stock_selected'])
+                self.assertFalse(result.metadata['emergency_selected'])
+                result.generation.assert_called_once()
+
+    def test_ripple_coin_conflicts_in_each_source_of_photo_evidence(self) -> None:
+        '''Even a matching caption cannot override a different coin in the alt text or slug.'''
+        solana = {'title': _SOLANA_TITLE}
+        for subject, alt, slug in (
+            (_RIPPLE_ALT, '', 'image'),
+            ('Solana logo', _RIPPLE_ALT, 'image'),
+            ('Solana logo', '', 'hand-holding-a-ripple-cryptocurrency-coin'),
+            ('Solana coin beside a Ripple token', '', 'image'),
+            ('Ripple coin, cryptocurrency, Solana', '', 'image'),
+            ('RIPPLE crypto tokens', '', 'image'),
+            ('Ripple digital currency coin', '', 'image'),
+        ):
+            with self.subTest(subject=subject, alt=alt, slug=slug):
+                candidate = ImageCandidate(
+                    'pexels', subject_text=subject, photo_description=alt,
+                    source_page_url=f'https://www.pexels.com/photo/{slug}-6780914/',
+                )
+                self.assertEqual(rescue_relevance_match(candidate, solana), 'relevance_no_subject_match')
+
+    def test_ripple_asset_requires_a_coin_or_token_depiction(self) -> None:
+        '''Protect XRP coverage without confusing the company or ordinary language with a coin.'''
+        xrp = {'title': 'XRP escrow holdings change'}
+        self.assertEqual(rescue_relevance_match(ImageCandidate('pexels', subject_text=_RIPPLE_ALT), xrp), 'direct')
+        for text in ('Ripple', 'Ripple logo', 'Ripple Labs headquarters', 'A ripple effect on water'):
+            with self.subTest(text=text):
+                self.assertNotIn('xrp', depicted_assets(text))
+        self.assertEqual(primary_story_assets({'title': 'Ripple launches a Solana token'}), {'solana'})
 
     def test_single_asset_coverage_and_comparisons(self) -> None:
         '''Reject coequal competing subjects while retaining comparisons, aliases and concrete focus.'''
