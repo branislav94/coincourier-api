@@ -99,6 +99,17 @@ class StockLibraryTests(unittest.TestCase):
         self.read.assert_called_once()
         self.assertEqual(self.read.call_args.args[0], 22)
 
+    def test_saved_ripple_media_cannot_be_reused_for_solana_after_cooldown(self) -> None:
+        '''Recheck the old grade before loading or publishing the attachment used by DEV post 7968.'''
+        article = {'title': 'Particula Rates 12 Solana Tokenized Funds AAA to BBB+'}
+        row = _row(6780914, 'A hand holding a Ripple cryptocurrency coin', stock_relevance='thematic')
+        row.update(wp_media_id=6911, wp_post_id=6912)
+        metadata = json.loads(row['wp_media_metadata_json'])
+        self.assertIsNone(self._select(row, article=article))
+        self.read.assert_not_called()
+        self.assertFalse(library.saved_stock_eligible(_history(row), 6911, metadata, article))
+        self.assertTrue(library.saved_stock_eligible(_history(row), 6911, metadata, {'title': 'XRP holdings'}))
+
     def test_legacy_row_seeds_crop_hash_without_the_previous_decision(self) -> None:
         '''Use the original credit while excluding the previous search and failure telemetry.'''
         selected = self._select(_row(1, mode='old', emergency_stock_rescue=True, stock_relevance='thematic'))
