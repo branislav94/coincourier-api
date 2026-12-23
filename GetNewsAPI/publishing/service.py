@@ -178,6 +178,7 @@ class PublishingService:
                 duplicate_guard.decision = None
                 raw_id = claim.article.get("raw_article_id") or claim.article.get("durable_raw_article_id")
                 duplicate_guard.raw_article_id = _optional_int(raw_id)
+                duplicate_guard.rich_article = claim.article
             outcome = self._publish_claim(claim, duplicate_guard=duplicate_guard)
             if duplicate_guard is not None and duplicate_guard.decision is not None:
                 for name, count in duplicate_guard.decision.counters.items():

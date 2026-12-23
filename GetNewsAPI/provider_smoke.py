@@ -1,8 +1,11 @@
 import os
 
 from openai import OpenAI
+from publishing import flux
 
 from config import (
+    BFL_API_KEY,
+    BFL_IMAGE_ENABLED,
     GROK_API_KEY,
     GROK_BASE_URL,
     GROK_IMAGE_ASPECT_RATIO,
@@ -11,14 +14,18 @@ from config import (
     GROK_REASONING_EFFORT,
     GROK_TEXT_MODEL,
     IMAGE_FALLBACK_PROVIDER,
+    IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED,
+    IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT,
     IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED,
     IMAGE_GENERATION_ON_PROVIDER_ERROR,
     IMAGE_GLOBAL_CANDIDATE_LIMIT,
     IMAGE_LICENSE_ALLOWLIST,
+    IMAGE_REQUIRE_FEATURED_IMAGE,
     IMAGE_SEARCH_ENGINE,
     IMAGE_SEARCH_PROVIDERS,
     IMAGE_SOURCE_MODE,
     IMAGE_SOURCE_PRIORITY,
+    IMAGE_STOCK_LIBRARY_REUSE_ENABLED,
     OPENAI_IMAGE_FALLBACK,
     PRIMARY_IMAGE_PROVIDER,
     PRIMARY_LLM_PROVIDER,
@@ -48,6 +55,7 @@ def _provider_label(provider: str) -> str:
 
 
 def _expected_image_flow() -> str:
+    '''Describe eligible providers in order without making a paid request.'''
     mode = (IMAGE_SOURCE_MODE or "hybrid").strip().lower()
     priority = (IMAGE_SOURCE_PRIORITY or "stock_first").strip().lower()
     primary = _provider_label(PRIMARY_IMAGE_PROVIDER)
@@ -66,6 +74,17 @@ def _expected_image_flow() -> str:
         if openai_fallback:
             flow.append("openai")
         return " -> ".join(flow)
+
+    if IMAGE_SEARCH_ENGINE == 'v2' and mode in {'hybrid', 'stock'} and IMAGE_REQUIRE_FEATURED_IMAGE:
+        flow = ['source'] if priority == 'source_first' and USE_SOURCE_IMAGES else []
+        flow.extend(search_providers)
+        if IMAGE_EMERGENCY_STOCK_RESCUE_ENABLED and IMAGE_EMERGENCY_STOCK_RESCUE_LIMIT > 0:
+            if IMAGE_STOCK_LIBRARY_REUSE_ENABLED:
+                flow.append('wp-library')
+            flow.append('emergency-stock')
+            if IMAGE_STOCK_LIBRARY_REUSE_ENABLED:
+                flow.extend(_provider_label(p) for p in flux.rescue_order(BFL_IMAGE_ENABLED, BFL_API_KEY))
+        return ' -> '.join(flow)
 
     generated = [primary]
     if openai_fallback and primary != "openai":

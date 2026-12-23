@@ -32,8 +32,7 @@ _NON_NAME_WORDS = GENERIC_CONCEPTS | STRONG_CRYPTO_CONTEXT | SUPPORTING_CONTEXT 
     "quantum", "selloff", "signature", "storage", "support", "the", "trading", "wallet", "warnings",
 }
 _TRADING_CHART = re.compile(r"\b(?:candlestick|financial|price|stock|trading|market) (?:charts?|graphs?)\b", re.I)
-# An unlabeled market chart can illustrate several markets. Any additional
-# instrument, company or commodity name needs its own article-side evidence.
+# Unlabeled illustrations can only represent the broader market.
 _GENERIC_CHART_WORDS = frozenset(
     'a an the of on and with in at showing displayed display screen screens monitor laptop '
     'red green blue black white lines candles candlestick candlesticks bars price stock market '
@@ -83,6 +82,14 @@ _GENERIC_SCENE = re.compile(
     r'\b(?:hand[ -]?shakes?|shaking hands|people in (?:a |an )?(?:meeting|office)|'
     r'(?:man|woman|people|traders?) (?:drinking|watching|looking at))\b', re.I,
 )
+_MEDICAL = re.compile(
+    r'\b(?:pills?|syringes?|vaccines?|medications?|medicines?|medical|health[ -]?care|'
+    r'hospitals?|pharmac(?:y|ies|euticals?)|stethoscopes?)\b', re.I,
+)
+_COUNTRYSIDE = re.compile(
+    r'\b(?:countryside|(?:rural|pastoral|scenic) (?:scenes?|landscapes?)|meadows?|pastures?)\b', re.I,
+)
+_FRAUD = re.compile(r'\b(?:fraud(?:ulent)?|scams?|ponzi|(?:investment|pyramid) schemes?)\b', re.I)
 
 
 def _shares_named_subject(story: str, description: str) -> bool:
@@ -110,13 +117,12 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
     story = f'{headline} {lead}'
     public = descriptive_text(candidate.photo_description, creator_name=candidate.creator_name)
     expected = primary_story_assets(article)
-    if conflicting_asset(expected, description, public):
-        return 'relevance_no_subject_match'
-    # A page slug may expose an omitted competitor, never establish a positive match.
-    if expected and candidate.provider in {'pixabay', 'pexels'}:
+    evidence = {description, public}
+    # A page slug may expose an omitted subject, never establish a positive match.
+    if candidate.provider in {'pixabay', 'pexels'}:
         slug = _PHOTO_SLUG.fullmatch(candidate.source_page_url or '')
-        if slug and conflicting_asset(expected, slug[1].replace('-', ' ')):
-            return 'relevance_no_subject_match'
+        if slug:
+            evidence.add(slug[1].replace('-', ' '))
 
     event = specific_stock_topic(article)
     # Check both provider copy and public alt before any direct-match shortcut.
@@ -124,7 +130,12 @@ def rescue_relevance_match(candidate: ImageCandidate, article: dict[str, Any]) -
     focus = headline or lead
     market_event = _MARKET_EVENT.search(focus)
     market = bool(market_event or _MARKET_ANALYSIS.search(focus))
-    for text in {description, public} - {''}:
+    unnamed_fraud = not expected and _FRAUD.search(story)
+    for text in evidence - {''}:
+        if conflicting_asset(expected, text) or (unnamed_fraud and depicted_assets(text)):
+            return 'relevance_no_subject_match'
+        if any(scene.search(text) and not scene.search(story) for scene in (_MEDICAL, _COUNTRYSIDE)):
+            return 'relevance_no_subject_match'
         if ambiguous_asset_scene(expected, text, market=market):
             return 'relevance_no_subject_match'
         if event == 'research' and depicted_assets(text):

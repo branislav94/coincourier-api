@@ -35,6 +35,8 @@ SAFE_TEST_ENVIRONMENT = {
     "VECTOR_DB_SSL_ENABLED": "false",
     "CRYPTO_NEWS_TOKEN": "unit-test-only",
     "GROK_API_KEY": "unit-test-only",
+    'BFL_API_KEY': '',
+    'BFL_IMAGE_ENABLED': '',
     "OPENAI_API_KEY": "unit-test-only",
     "ENRICHMENT_MODEL": "gpt-5.6-luna",
     "ENRICHMENT_REASONING_EFFORT": "low",

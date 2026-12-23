@@ -202,8 +202,23 @@ Check `generation_blocked_reason` when no eligible image was found. Provider
 outages may reduce publishing throughput. Resolve the failed dependency
 before interpreting the results as an image-quality improvement.
 
-With `IMAGE_REQUIRE_FEATURED_IMAGE=true` (default), the final chain tries
-Grok and then OpenAI if Grok returns no image. `generation_attempts` counts
+With `IMAGE_REQUIRE_FEATURED_IMAGE=true` (default), a nonempty `BFL_API_KEY`
+puts FLUX 3 Image Klein first in the V2 stock and hybrid generation chain.
+Keep the key in the service environment. Leave `PRIMARY_IMAGE_PROVIDER=grok`
+and `IMAGE_FALLBACK_PROVIDER=openai` unchanged. Missing credentials or
+`BFL_IMAGE_ENABLED=false` restore the previous Grok then OpenAI chain.
+
+Each selection submits one 1536×1024 JPEG request at most to FLUX. The client
+polls the assigned job with a 90-second budget. A transient read failure
+allows one more GET for the same job or download. The client never replays
+the POST. An ordinary failure can still lead to a Grok or OpenAI request.
+Explicit moderation stops the chain with `generation_blocked_reason=flux_moderated`.
+A WordPress upload failure after generation also stops the chain. A later
+publication retry can start a new selection and incur a separate charge.
+
+Use `reported_credits` from the FLUX ready event for cost tracking when
+available, even if the subsequent download fails. Treat missing cost as
+unknown and reconcile actual charges with the provider. `generation_attempts` counts
 image helper calls. `generation_succeeded` identifies the provider returning
 image bytes. Neither proves a billable request or successful WordPress
 publication. Use `final_image_source`, `final_image_failure` and the published
@@ -230,8 +245,7 @@ IMAGE_STOCK_LIBRARY_REUSE_ENABLED=true
 IMAGE_REQUIRE_FEATURED_IMAGE=true
 ```
 
-Retain `IMAGE_SEARCH_ENGINE=v2`, provider order
-`pexels,pixabay,openverse,wikimedia`,
+Retain `IMAGE_SEARCH_ENGINE=v2`, `IMAGE_SEARCH_PROVIDERS=pexels,pixabay`,
 `IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED=true`, and
 `IMAGE_GENERATION_ON_PROVIDER_ERROR=false`, with all current thresholds, models,
 dimensions, license rules and reuse settings. Restart through the existing DEV

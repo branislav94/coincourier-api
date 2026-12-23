@@ -144,7 +144,9 @@ class WikimediaRequestTests(unittest.TestCase):
     def test_exact_bounded_request_and_descriptive_user_agent(self) -> None:
         '''Request File namespace metadata without snippets or inferred search type.'''
         client = PayloadClient({"query": {"pages": [page()]}})
-        provider = WikimediaProvider(client=client, per_page=500)
+        self.assertEqual(WikimediaProvider(client=client).per_page, 10)
+        with patch('image_search.providers.wikimedia.IMAGE_SEARCH_RESULTS_PER_QUERY', 10):
+            provider = WikimediaProvider(client=client, per_page=500)
         items = provider.search("bitcoin etf liquidity")
         args, kwargs = client.calls[0]
         self.assertEqual(args, ("wikimedia", "bitcoin etf liquidity", WIKIMEDIA_SEARCH_URL))

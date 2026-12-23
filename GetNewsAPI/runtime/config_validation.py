@@ -218,6 +218,7 @@ def _validate_image_provider_keys(
     environment: Mapping[str, str],
     issues: list[ConfigIssue],
 ) -> None:
+    _boolean(environment, 'BFL_IMAGE_ENABLED', bool(_value(environment, 'BFL_API_KEY')), issues)
     providers = {_value(environment, "PRIMARY_IMAGE_PROVIDER") or "grok"}
     fallback_enabled = _boolean(
         environment,
@@ -311,6 +312,7 @@ def validate_runtime_config(
         "PUBLISH_DURABLE_STATE_ENABLED",
         "PUBLISH_DAILY_HARD_CAP_ENABLED",
         "DUPLICATE_SHADOW_ENABLED",
+        'SEC_FILING_DEDUP_ENABLED',
         "FILE_LOGGING_ENABLED",
     ):
         _boolean(env, flag, False, issues)

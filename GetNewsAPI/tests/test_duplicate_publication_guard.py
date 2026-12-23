@@ -21,6 +21,7 @@ from operations.locking import JobLockError
 from publishing.models import PublicationArticle, PublicationContext, PublicationResult
 from publishing.service import PublishingService
 from publishing.wordpress import publisher
+from repositories.duplicate_assessments import DuplicateAssessmentRepository
 from repositories.publication import PublicationClaim
 
 
@@ -183,6 +184,135 @@ class ClaimRepository:
 
 
 class PublicationGuardTests(unittest.TestCase):
+    def test_filing_opt_in_serializes_exact_copies_only_when_enabled(self) -> None:
+        '''Neither default shadow nor explicit off can enforce the filing rule.'''
+        store = SharedStore()
+        for row in store.rich.values():
+            row.update(
+                title='Issuer files annual SEC report',
+                full_text='<p>Issuer reports annual revenue in its '
+                          '<a href="https://www.sec.gov/Archives/edgar/data/123/000149315226057580/report.htm">filing</a>.</p>',
+            )
+
+        def published(raw_id: int, accession: str, hours: int) -> list[dict]:
+            '''Simulate the committed posts visible to the next lock owner.'''
+            store.assert_owned()
+            return [row for row in store.rich.values() if row['published']]
+
+        store.published_filings = Mock(side_effect=published)
+        for mode, enabled in (('shadow', False), ('off', True)):
+            with patch.object(config, 'SEC_FILING_DEDUP_ENABLED', enabled):
+                guard = store.guard(10, mode)
+                guard.rich_article = store.rich[110]
+                with guard.hold():
+                    guard.check()
+        store.published_filings.assert_not_called()
+        self.assertFalse(store.events)
+        workers = [self.service(store, rich_id, mode='shadow')[0] for rich_id in store.rich]
+        with (
+            patch.object(config, 'SEC_FILING_DEDUP_ENABLED', True),
+            self.wordpress(store), ThreadPoolExecutor(max_workers=2) as pool,
+        ):
+            results = list(pool.map(lambda worker: worker.publish_due(1), workers))
+        self.assertEqual(sum(result['exact_blocks'] for result in results), 1)
+        self.assertEqual(sum(result['duplicates_rejected'] for result in results), 1)
+        self.assertEqual(len(store.media_calls), 1)
+        self.assertEqual(len(store.requests), 1)
+
+    def test_filing_query_requires_recent_verified_post(self) -> None:
+        '''Exclude unpublished, stale or future rows before parsing citations.'''
+        connection, cursor = Mock(), Mock()
+        connection.cursor.return_value = cursor
+        cursor.fetchall.return_value = []
+        repo = DuplicateAssessmentRepository(connect=Mock(return_value=connection))
+        self.assertEqual(repo.published_filings(10, '000149315226057580', 48), [])
+        sql, params = cursor.execute.call_args.args
+        self.assertIn('r.published = 1 AND r.wp_post_id > 0', sql)
+        self.assertIn('BETWEEN TIMESTAMPADD(HOUR, -%s, UTC_TIMESTAMP()) AND UTC_TIMESTAMP()', sql)
+        self.assertEqual(params, (10, 48, '%/000149315226057580/%'))
+        cursor.close.assert_called_once()
+        connection.close.assert_called_once()
+
+    @patch.object(config, 'SEC_FILING_DEDUP_ENABLED', True)
+    def test_identical_sec_disclosure_blocks_before_image_even_in_shadow(self) -> None:
+        '''Different rewrites citing the same current SEC disclosure share one publication.'''
+        store = SharedStore()
+        current = '<a href="https://www.sec.gov/Archives/edgar/data/1829311/000149315226057580/ex99-1.htm">SEC filing</a>'
+        earlier = current.replace('057580', '056596')
+        prior = store.rich[120]
+        prior.update(
+            title='BitMine Reports Holding 5% of Ethereum Supply',
+            full_text=f'<p>BitMine Immersion Technologies said it held 6,115,953 ETH as of December 20, 2026.</p>{current}{earlier}',
+            publish_status='published', published=1, wp_post_id=7978,
+        )
+        store.published_filings = Mock(return_value=[prior])
+        cases = (
+            ('Bitmine Immersion Technologies Reports 5% of Stated Ether Supply',
+             '(NYSE: BMNR) disclosed holdings of 6,115,953 ETH'),
+            ('Bitmine Immersion Technologies Reports 5% Ethereum Supply Holding',
+             'disclosed its Ethereum holdings on December 21, 2026. It held 6,115,953 ether.'),
+            ('Bitmine Reaches 5 Percent of Stated Ethereum Supply',
+             'reported holding 6115953 ETH as of December 20-21, 2026.'),
+            ('BitMine Files Report on 6.1 Million ETH Holdings',
+             f'disclosed its cryptocurrency positions through a Dec. 21, 2026 SEC filing. The total was <strong>6,115,953 ETH</strong>. {earlier}'),
+        )
+        for title, lead in cases:
+            with self.subTest(title=title), self.wordpress(store):
+                store.rich[110].update(
+                    title=title, full_text=f'<p>Bitmine Immersion Technologies {lead}</p>{current}',
+                    publish_status='fresh', publish_attempt_count=0,
+                )
+                service, repo = self.service(store, 110, mode='shadow')
+                result = service.publish_due(1)
+                self.assertEqual(result['duplicates_rejected'], 1)
+                self.assertEqual(result['same_event_blocks'], 1)
+                self.assertEqual(result['failed'], 0)
+                self.assertEqual(repo.rejections[0].canonical_wp_id, 7978)
+                self.assertEqual(store.audits[-1][2]['accession'], '000149315226057580')
+        self.assertFalse(store.media_calls)
+        self.assertFalse(store.requests)
+
+    @patch.object(config, 'SEC_FILING_DEDUP_ENABLED', True)
+    def test_sec_citation_alone_cannot_block(self) -> None:
+        '''A new event, amendment, ambiguous filing or missing WP proof must remain publishable.'''
+        store = SharedStore()
+        current = '<a href="https://www.sec.gov/Archives/edgar/data/1829311/000149315226057580/report.htm">filing</a>'
+        title = 'BitMine Reports Holding 5% of Ethereum Supply'
+        body = f'<p>BitMine said it held 6,115,953 ETH.</p>{current}'
+        prior = dict(store.rich[120], title=title, full_text=body, wp_post_id=7978, published=1)
+        cases = (
+            {'full_text': body + current.replace('057580', '057581')},
+            {'full_text': body.replace('6,115,953', '6,120,000')},
+            {'full_text': body.replace('6,115,953', '6.1 million')},
+            {'full_text': body.replace('www.sec.gov', 'www.sec.gov.invalid')},
+            {'full_text': body + current.replace('1829311', '1829312')},
+            {'full_text': body.replace('said', 'said in a correction that')},
+            {'full_text': body.replace('ETH.', 'ETH, but now holds 6,300,000 ETH.')},
+            {'full_text': body.replace('ETH.', 'ETH and 7,000,000 ETH in a later filing.')},
+            {'title': 'BitMine Announces New Share Buyback'},
+            {'title': title + ' and Launches a Buyback'},
+            {'title': title + ' in Amended Filing'},
+            {'title': title.replace('BitMine', 'Other'), 'full_text': body.replace('BitMine', 'Other')},
+        )
+        guard = store.guard(10, 'shadow')
+        self.enterContext(guard.hold())
+        store.published_filings = Mock(return_value=[prior])
+        for change in cases:
+            with self.subTest(change=change):
+                guard.rich_article = {**store.rich[110], 'title': title, 'full_text': body, **change}
+                guard.check()
+                self.assertFalse(guard.decision.reject)
+        guard.rich_article = dict(store.rich[110], title=title, full_text=body)
+        for change in ({'wp_post_id': None}, {'id': 110}, {'raw_article_id': 10}):
+            with self.subTest(change=change):
+                store.published_filings.return_value = [{**prior, **change}]
+                guard.check()
+                self.assertFalse(guard.decision.reject)
+        store.published_filings.return_value = [prior]
+        store.save_assessments = Mock(return_value=0)
+        with self.assertRaises(PublicationDuplicateUnavailable):
+            guard.check()
+
     def adapter(self):
         adapter = publisher.WordPressPublisher()
         adapter.reconcile = Mock(return_value=None)

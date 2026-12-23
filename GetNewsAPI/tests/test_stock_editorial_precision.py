@@ -43,11 +43,62 @@ _CASES = (
         'Particula rated twelve tokenized funds on Solana.',
         'pexels', 6780914, _RIPPLE_ALT, 'Solana cryptocurrency coin',
     ),
+    (
+        8002, 'DOJ Seizes 48 Domains Tied to Alleged Crypto Investment Scheme',
+        'The US Department of Justice seized 48 web domains connected to an alleged crypto investment scheme.',
+        'pexels', 1036638,
+        'High-quality image of a Ripple (XRP) coin on a neutral backdrop, perfect for finance and cryptocurrency themes.',
+        'Cryptocurrency coin',
+    ),
+    (
+        8004, 'Anchorage Tests Post-Quantum Bitcoin Transactions',
+        'Anchorage Digital completed a proof-of-concept test that moved bitcoin through a post-quantum vault.',
+        'pexels', 5435969,
+        'A close-up of a bitcoin, pills, and a syringe, highlighting intersections of finance and healthcare.',
+        'Bitcoin coin on a desk',
+    ),
+    (
+        8008, 'Ether Futures Open Interest Reported Near $19 Billion Amid Price Movement',
+        'Ether traded at $1,478.90 while open interest changed.',
+        'pexels', 39020468, 'Close-up of cryptocurrency chart on a monitor showing Binance data in Valencia, Spain.',
+        'Ethereum coin in front of a trading chart',
+    ),
 )
 
 
 class StockEditorialPrecisionTests(unittest.TestCase):
     '''Check publication and library behavior for misleading or weak crypto stock.'''
+
+    def test_alt_or_slug_can_disqualify_short_provider_copy(self) -> None:
+        '''An incomplete caption must not mask an unsupported subject on another delivery.'''
+        for title, subject, conflict in (
+            ('Ethereum price outlook', 'Ethereum coin', 'cryptocurrency trading chart display in Valencia'),
+            ('Bitcoin custody update', 'Bitcoin coin', 'bitcoin and syringe'),
+            ('Crypto fraud investigation', 'Cryptocurrency coin', 'Ripple coin'),
+        ):
+            for alt, slug in ((conflict, 'image'), ('', conflict.replace(' ', '-'))):
+                with self.subTest(title=title, alt=alt, slug=slug):
+                    candidate = ImageCandidate(
+                        'pexels', subject_text=subject, photo_description=alt,
+                        source_page_url=f'https://www.pexels.com/photo/{slug}-39020468/',
+                    )
+                    self.assertEqual(rescue_relevance_match(candidate, {'title': title}), 'relevance_no_subject_match')
+
+    def test_secondary_subject_requires_story_evidence(self) -> None:
+        '''Keep ordinary crypto illustrations and scenes supported by the article.'''
+        for title, subject, grade in (
+            ('Bitcoin adoption expands', 'Bitcoin coin beside pills', 'relevance_no_subject_match'),
+            ('Bitcoin miner gets a cash injection', 'Bitcoin coin beside a syringe', 'relevance_no_subject_match'),
+            ('Bitcoin adoption expands', 'Bitcoin coin in a rural landscape', 'relevance_no_subject_match'),
+            ('Bitcoin adoption expands', 'Bitcoin coin at a shop', 'direct'),
+            ('Hospitals start accepting Bitcoin', 'Bitcoin coin with a syringe', 'direct'),
+            ('Bitcoin investment fraud', 'A Bitcoin coin', 'direct'),
+            ('Crypto investment fraud', 'A cryptocurrency coin', 'thematic'),
+            ('Crypto market update', 'Ripple cryptocurrency coin', 'thematic'),
+        ):
+            with self.subTest(title=title, subject=subject):
+                candidate = ImageCandidate('pexels', subject_text=subject)
+                self.assertEqual(rescue_relevance_match(candidate, {'title': title}), grade)
 
     def test_bad_image_never_reaches_upload_on_strict_or_emergency_route(self) -> None:
         '''Reject high-scoring incorrect depictions before downloading them.'''
@@ -84,20 +135,22 @@ class StockEditorialPrecisionTests(unittest.TestCase):
                 )
                 self.assertEqual([item.media_id for item in ranked], [99201])
 
-    def test_ripple_coin_alone_cannot_survive_as_thematic_stock(self) -> None:
+    def test_unsafe_images_alone_cannot_survive_as_thematic_stock(self) -> None:
         '''Remove the better candidate so ranking cannot mask an unsafe fallback.'''
         fixture = fixtures.EmergencyRescueRelevancePublicationTests()
-        for score in (0.99, 0.60):
-            with self.subTest(score=score):
-                result = fixture.publish_fixture(
-                    fixtures.identity_review_article(7968, _SOLANA_TITLE, 'Particula rated funds on Solana.'),
-                    photos=(pexels_photo(6780914, _RIPPLE_ALT),), scores={'pexels:6780914': score},
-                    generated=True,
-                )
-                self.assertEqual(result.downloads, [])
-                self.assertFalse(result.metadata['strict_stock_selected'])
-                self.assertFalse(result.metadata['emergency_selected'])
-                result.generation.assert_called_once()
+        for post, title, lead, provider, asset, wrong, _ in _CASES:
+            for score in (0.99, 0.60):
+                with self.subTest(post=post, score=score):
+                    result = fixture.publish_fixture(
+                        fixtures.identity_review_article(post, title, lead),
+                        hits=(pixabay_hit(asset, wrong),) if provider == 'pixabay' else (),
+                        photos=(pexels_photo(asset, wrong),) if provider == 'pexels' else (),
+                        scores={f'{provider}:{asset}': score}, generated=True,
+                    )
+                    self.assertEqual(result.downloads, [])
+                    self.assertFalse(result.metadata['strict_stock_selected'])
+                    self.assertFalse(result.metadata['emergency_selected'])
+                    result.generation.assert_called_once()
 
     def test_ripple_coin_conflicts_in_each_source_of_photo_evidence(self) -> None:
         '''Even a matching caption cannot override a different coin in the alt text or slug.'''
@@ -162,6 +215,10 @@ class StockEditorialPrecisionTests(unittest.TestCase):
         '''Treat a screen explicitly showing quotes differently from an illustrative chart.'''
         article = {'title': 'Ethereum price rises above $1,570'}
         for unsafe in (
+            'Cryptocurrency chart on a monitor',
+            'Cryptocurrency trading chart, Ethereum',
+            'Cryptocurrency trading chart. Ethereum',
+            'Cryptocurrency candlesticks on a phone',
             'Ethereum prices on a monitor',
             'Smartphone displaying the current ETH price',
             'A laptop displaying Ethereum market data',

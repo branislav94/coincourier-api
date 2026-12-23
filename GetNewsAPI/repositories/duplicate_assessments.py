@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from contextlib import closing
 import json
 from typing import Any, Callable, Iterable, Mapping
 
@@ -14,6 +15,30 @@ from duplicate_detection.policy import DuplicateAssessment
 class DuplicateAssessmentRepository:
     def __init__(self, connect: Callable[[], Any] | None = None) -> None:
         self._connect = connect or (lambda: mysql.connector.connect(**DB_CONFIG))
+
+    def published_filings(self, raw_id: int, accession: str, lookback_hours: int) -> list[dict[str, Any]]:
+        '''Read recent published reports only. A text hit is never sufficient proof.'''
+        with closing(self._connect()) as conn, closing(conn.cursor(dictionary=True)) as cursor:
+            cursor.execute(
+                '''
+                SELECT r.id, c.id AS raw_article_id, r.title, r.full_text, r.wp_post_id
+                FROM rich_crpytonews r
+                JOIN cryptonewsapi c
+                  ON (r.raw_article_id = c.id OR (
+                      r.raw_article_id IS NULL AND r.news_url = c.news_url AND c.news_url <> ''
+                      AND NOT EXISTS (SELECT 1 FROM cryptonewsapi other_source
+                                      WHERE other_source.news_url = c.news_url AND other_source.id <> c.id)))
+                WHERE c.id <> %s AND COALESCE(c.processing_status, '') <> 'duplicate'
+                  AND r.published = 1 AND r.wp_post_id > 0
+                  AND COALESCE(r.publish_status, '') NOT IN ('duplicate', 'manual_review')
+                  AND COALESCE(r.published_at, r.wp_post_created_at, r.insertDate)
+                      BETWEEN TIMESTAMPADD(HOUR, -%s, UTC_TIMESTAMP()) AND UTC_TIMESTAMP()
+                  AND r.full_text LIKE %s
+                ORDER BY r.id ASC LIMIT 50
+                ''',
+                (raw_id, max(1, lookback_hours), f'%/{accession}/%'),
+            )
+            return list(cursor.fetchall())
 
     def load_source_article(self, raw_id: int) -> dict[str, Any] | None:
         """Read original provider evidence, never the rewritten rich body."""

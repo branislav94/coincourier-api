@@ -169,15 +169,19 @@ if not 1 <= ENRICHMENT_MAX_OUTPUT_TOKENS <= 4096:
     raise ValueError("ENRICHMENT_MAX_OUTPUT_TOKENS must be an integer between 1 and 4096")
 
 USE_API_IMAGES = int(os.getenv("USE_API_IMAGES", "1"))
-OPENAI_IMAGE_MODEL = os.getenv("OPENAI_IMAGE_MODEL", os.getenv("IMAGE_MODEL", "gpt-image-1"))
+OPENAI_IMAGE_MODEL = os.getenv('OPENAI_IMAGE_MODEL', os.getenv('IMAGE_MODEL', 'gpt-image-2.6-flare'))
 IMAGE_MODEL = OPENAI_IMAGE_MODEL
-IMAGE_QUALITY = os.getenv("IMAGE_QUALITY", "high")
+IMAGE_QUALITY = os.getenv('IMAGE_QUALITY', 'medium')
 IMAGE_SIZE = os.getenv("IMAGE_SIZE", "1024x1024")
 IMAGE_SOURCE_MODE = os.getenv("IMAGE_SOURCE_MODE", "hybrid").strip().lower()
 IMAGE_SOURCE_PRIORITY = os.getenv("IMAGE_SOURCE_PRIORITY", "stock_first").strip().lower()
 USE_SOURCE_IMAGES = _env_bool("USE_SOURCE_IMAGES", False)
 PRIMARY_IMAGE_PROVIDER = os.getenv("PRIMARY_IMAGE_PROVIDER", "grok").strip().lower()
 IMAGE_FALLBACK_PROVIDER = os.getenv("IMAGE_FALLBACK_PROVIDER", "openai").strip().lower()
+
+# An installed BFL key opts in only the mandatory V2 generation rescue.
+BFL_API_KEY = os.getenv('BFL_API_KEY', '').strip()
+BFL_IMAGE_ENABLED = _env_bool('BFL_IMAGE_ENABLED', bool(BFL_API_KEY))
 
 GROK_IMAGE_MODEL = os.getenv("GROK_IMAGE_MODEL", "grok-imagine-image-quality")
 GROK_IMAGE_ASPECT_RATIO = os.getenv("GROK_IMAGE_ASPECT_RATIO", "16:9")
@@ -209,7 +213,7 @@ IMAGE_SEARCH_PROVIDERS = tuple(
     ).split(",")
     if provider.strip()
 )
-IMAGE_SEARCH_RESULTS_PER_QUERY = int(os.getenv("IMAGE_SEARCH_RESULTS_PER_QUERY", "10"))
+IMAGE_SEARCH_RESULTS_PER_QUERY = int(os.getenv('IMAGE_SEARCH_RESULTS_PER_QUERY', '20'))
 IMAGE_GLOBAL_CANDIDATE_LIMIT = int(os.getenv("IMAGE_GLOBAL_CANDIDATE_LIMIT", "50"))
 IMAGE_MIN_WIDTH = int(os.getenv("IMAGE_MIN_WIDTH", "1200"))
 IMAGE_MIN_HEIGHT = int(os.getenv("IMAGE_MIN_HEIGHT", "675"))
@@ -236,13 +240,13 @@ IMAGE_REQUIRE_FEATURED_IMAGE = _env_bool("IMAGE_REQUIRE_FEATURED_IMAGE", True)
 PEXELS_ENABLED = _env_bool("PEXELS_ENABLED", True)
 PEXELS_API_KEY = os.getenv("PEXELS_API_KEY")
 PEXELS_ORIENTATION = os.getenv("PEXELS_ORIENTATION", "landscape")
-PEXELS_PER_PAGE = int(os.getenv("PEXELS_PER_PAGE", "10"))
+PEXELS_PER_PAGE = int(os.getenv('PEXELS_PER_PAGE', '20'))
 PEXELS_MIN_SCORE = float(os.getenv("PEXELS_MIN_SCORE", "0.72"))
 
 PIXABAY_ENABLED = _env_bool("PIXABAY_ENABLED", True)
 PIXABAY_API_KEY = os.getenv("PIXABAY_API_KEY")
 PIXABAY_ORIENTATION = os.getenv("PIXABAY_ORIENTATION", "horizontal")
-PIXABAY_PER_PAGE = int(os.getenv("PIXABAY_PER_PAGE", "10"))
+PIXABAY_PER_PAGE = int(os.getenv('PIXABAY_PER_PAGE', '20'))
 PIXABAY_MIN_SCORE = float(os.getenv("PIXABAY_MIN_SCORE", "0.78"))
 
 OPENVERSE_ENABLED = _env_bool("OPENVERSE_ENABLED", True)
@@ -298,6 +302,7 @@ DUPLICATE_SHADOW_ENABLED = _env_bool("DUPLICATE_SHADOW_ENABLED", False)
 _duplicate_mode = duplicate_mode(os.environ)
 DUPLICATE_ENFORCEMENT_MODE = _duplicate_mode.mode
 DUPLICATE_ENFORCEMENT_MODE_SOURCE = _duplicate_mode.source
+SEC_FILING_DEDUP_ENABLED = _env_bool('SEC_FILING_DEDUP_ENABLED', False)
 _public_copy_mode = public_copy_mode(os.environ)
 PUBLIC_COPY_GATE_MODE = _public_copy_mode.mode
 PUBLIC_COPY_GATE_MODE_SOURCE = _public_copy_mode.source
