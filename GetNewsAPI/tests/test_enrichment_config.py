@@ -68,8 +68,55 @@ class EnrichmentConfigurationTests(unittest.TestCase):
         self.assertEqual(config.EMBEDDING_DIMENSIONS, 1536)
         self.assertFalse(config.EMBEDDING_ENABLED)
         self.assertEqual(config.GROK_IMAGE_MODEL, "grok-imagine-image-quality")
-        self.assertEqual(config.OPENAI_IMAGE_MODEL, "gpt-image-1")
+        self.assertEqual(config.OPENAI_IMAGE_MODEL, 'gpt-image-2.6-flare')
+        self.assertEqual(config.IMAGE_QUALITY, 'medium')
+        self.assertEqual(config.IMAGE_SIZE, '1024x1024')
+        self.assertEqual(config.IMAGE_SEARCH_RESULTS_PER_QUERY, 20)
+        self.assertEqual(config.PEXELS_PER_PAGE, 20)
+        self.assertEqual(config.PIXABAY_PER_PAGE, 20)
         self.assertEqual(config.IMAGE_SEARCH_ENGINE, "v1")
+
+    def test_explicit_image_and_stock_limits_are_preserved(self) -> None:
+        '''Honor the legacy model alias and give a provider-specific override priority.'''
+        values = dict(environment(), IMAGE_MODEL='legacy-model', IMAGE_QUALITY='low',
+                      IMAGE_SEARCH_RESULTS_PER_QUERY='12', PEXELS_PER_PAGE='9', PIXABAY_PER_PAGE='8')
+        config = load_config(values)
+        self.assertEqual(config.OPENAI_IMAGE_MODEL, 'legacy-model')
+        self.assertEqual(config.IMAGE_QUALITY, 'low')
+        self.assertEqual(config.IMAGE_SEARCH_RESULTS_PER_QUERY, 12)
+        self.assertEqual(config.PEXELS_PER_PAGE, 9)
+        self.assertEqual(config.PIXABAY_PER_PAGE, 8)
+        config = load_config(dict(values, OPENAI_IMAGE_MODEL='explicit-model'))
+        self.assertEqual(config.OPENAI_IMAGE_MODEL, 'explicit-model')
+        self.assertEqual(config.IMAGE_MODEL, 'explicit-model')
+
+    def test_filing_guard_requires_an_explicit_opt_in(self) -> None:
+        '''Reject invalid guard settings without changing general duplicate policy.'''
+        self.assertFalse(load_config(environment()).SEC_FILING_DEDUP_ENABLED)
+        enabled = load_config(dict(environment(), SEC_FILING_DEDUP_ENABLED='true'))
+        self.assertTrue(enabled.SEC_FILING_DEDUP_ENABLED)
+        self.assertEqual(enabled.DUPLICATE_ENFORCEMENT_MODE, 'shadow')
+        invalid = dict(environment(), SEC_FILING_DEDUP_ENABLED='unknown')
+        with self.assertRaisesRegex(ValueError, 'SEC_FILING_DEDUP_ENABLED'):
+            load_config(invalid)
+        issues = validate_runtime_config(invalid, profile='process')
+        self.assertIn('SEC_FILING_DEDUP_ENABLED', {issue.field for issue in issues})
+
+    def test_bfl_key_activates_only_the_rescue_option_and_allows_rollback(self) -> None:
+        '''The key is optional. An explicit false flag wins even with credentials.'''
+        self.assertFalse(load_config(environment()).BFL_IMAGE_ENABLED)
+        values = dict(environment(), BFL_API_KEY='  fixture  ')
+        config = load_config(values)
+        self.assertTrue(config.BFL_IMAGE_ENABLED)
+        self.assertEqual(config.BFL_API_KEY, 'fixture')
+        self.assertEqual(config.PRIMARY_IMAGE_PROVIDER, 'grok')
+        self.assertFalse(load_config(dict(values, BFL_IMAGE_ENABLED='false')).BFL_IMAGE_ENABLED)
+        self.assertFalse(load_config(dict(values, BFL_API_KEY='   ')).BFL_IMAGE_ENABLED)
+        invalid = dict(values, BFL_IMAGE_ENABLED='unknown')
+        with self.assertRaisesRegex(ValueError, 'BFL_IMAGE_ENABLED'):
+            load_config(invalid)
+        issues = validate_runtime_config(invalid, profile='publish')
+        self.assertIn('BFL_IMAGE_ENABLED', {issue.field for issue in issues})
 
     def test_explicit_enrichment_settings_do_not_change_writer_defaults(self):
         values = environment()

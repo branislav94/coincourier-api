@@ -290,6 +290,12 @@ def misleading_asset_chart(article: dict[str, Any], description: str) -> bool:
     if not pairs and not _ASSET_CHART.search(description):
         return False
     story_assets = primary_story_assets(article)
+    # A generic chart caption can hide a different trading pair on screen.
+    # Require the instrument in the caption itself, not just a trailing tag.
+    if not pairs and primary_market_graphic(description) and (story_assets or screen):
+        caption = re.split(r'[,;.!?#|]', description, maxsplit=1)[0]
+        if story_assets.isdisjoint(_named_assets(caption)):
+            return True
     for pair in pairs:
         base = _named_assets(f'{pair[1].upper()} price', article=True)
         if base and story_assets:

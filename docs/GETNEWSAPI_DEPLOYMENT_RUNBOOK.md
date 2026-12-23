@@ -66,9 +66,10 @@ set these explicit runtime values in the existing DEV resource:
 
 ```dotenv
 IMAGE_SEARCH_ENGINE=v2
-IMAGE_SEARCH_PROVIDERS=pexels,pixabay,openverse,wikimedia
-OPENVERSE_ENABLED=true
-WIKIMEDIA_ENABLED=true
+IMAGE_SEARCH_PROVIDERS=pexels,pixabay
+IMAGE_SEARCH_RESULTS_PER_QUERY=20
+PEXELS_PER_PAGE=20
+PIXABAY_PER_PAGE=20
 IMAGE_SOURCE_MODE=hybrid
 IMAGE_SOURCE_PRIORITY=stock_first
 IMAGE_GENERATION_ONLY_AFTER_SEARCH_EXHAUSTED=true
@@ -82,16 +83,17 @@ STOCK_IMAGE_REUSE_WINDOW_DAYS=20
 STOCK_IMAGE_REUSE_CHECK_WP_HISTORY=true
 PEXELS_MIN_SCORE=0.72
 PIXABAY_MIN_SCORE=0.78
-OPENVERSE_MIN_SCORE=0.70
-WIKIMEDIA_MIN_SCORE=0.70
+OPENAI_IMAGE_MODEL=gpt-image-2.6-flare
+IMAGE_QUALITY=medium
 ```
 
-Keep the existing dimensions, candidate budget, license allowlist, duplicate
-checks, Pexels/Pixabay credentials, and generated-provider/model settings.
-Openverse credentials remain optional; Wikimedia needs no credentials.
-`WIKIMEDIA_MIN_SCORE=0.70` is provisional and must be assessed using DEV evidence,
-without lowering any threshold during the trial. Runtime processes must restart
-after an environment change because configuration is captured at import time.
+Keep the existing candidate download budget, license allowlist, cooldown
+and Pexels/Pixabay credentials. Openverse and Wikimedia are outside this trial.
+For the DEV FLUX trial, provision `BFL_API_KEY` in the DEV service only.
+After genuine stock exhaustion expect FLUX 3 Image Klein, then Grok, then
+OpenAI on ordinary failures. Set `BFL_IMAGE_ENABLED=false` to roll back FLUX.
+Restart through the usual release process after an environment change because
+configuration is captured at import time.
 
 V2 may fetch providers concurrently. Identity groups are ordered by their first
 eligible variant in configured provider order and within-provider rank. After a

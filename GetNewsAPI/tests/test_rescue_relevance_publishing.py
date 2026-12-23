@@ -536,7 +536,7 @@ class EmergencyRescueRelevancePublicationTests(unittest.TestCase):
         }
         cases = (
             (purchase, pixabay_hit(14105101, 'Bitcoin, cryptocurrency, coin'), None),
-            (selloff, None, pexels_photo(14105102, 'Trading chart with red candlesticks')),
+            (selloff, None, pexels_photo(14105102, 'Bitcoin trading chart with red candlesticks')),
             (mining, pixabay_hit(1610912, 'high voltage pylon, electricity, power lines'), None),
             (market, INCIDENTS[1].hit(), None),
         )

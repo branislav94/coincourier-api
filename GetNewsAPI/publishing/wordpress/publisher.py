@@ -11,7 +11,7 @@ import requests
 import mysql.connector
 import io, tempfile
 from time import monotonic
-from PIL import Image as PILImage
+from PIL import Image as PILImage, ImageOps
 from openai import OpenAI
 import hashlib, random
 from datetime import datetime, timedelta, timezone
@@ -20,6 +20,8 @@ import unicodedata
 from dataclasses import replace
 from urllib.parse import urlsplit
 from config import (
+    BFL_API_KEY,
+    BFL_IMAGE_ENABLED,
     DB_CONFIG,
     DUPLICATE_ENFORCEMENT_MODE,
     GOOGLE_CLOUD_VISION_API_KEY,
@@ -36,8 +38,10 @@ from config import (
     IMAGE_GENERATION_ON_PROVIDER_ERROR,
     IMAGE_MIN_HEIGHT,
     IMAGE_MIN_WIDTH,
+    IMAGE_QUALITY,
     IMAGE_REQUIRE_FEATURED_IMAGE,
     IMAGE_SEARCH_ENGINE,
+    IMAGE_SIZE,
     IMAGE_SOURCE_PRIORITY,
     IMAGE_SOURCE_MODE,
     OPENAI_IMAGE_MODEL,
@@ -91,6 +95,7 @@ from repositories.publication import PublicationRepository
 from repositories.publication_capacity import CapacityRepository, CapacityUnavailable, CapacityAlreadyAttempted
 from publishing.capacity import CAPACITY_UNAVAILABLE, QUOTA_EXHAUSTED, STALE_BACKLOG, needs_freshness_review
 from publishing.wordpress import client as wordpress_client
+from publishing import flux
 from publishing.wordpress import media as wordpress_media
 from publishing.wordpress import persistence as wordpress_persistence
 from publishing.wordpress import seo as wordpress_seo
@@ -272,9 +277,9 @@ MARKET_LINKS = {name: fallback for name, (fallback, _key) in MARKET_LINK_SETTING
 MARKET_REFERRAL_URLS = _load_market_referral_urls(os.environ)
 _CUSTOM_REFERRALS = _load_custom_referrals(os.environ)
 
-IMG_MODEL   = OPENAI_IMAGE_MODEL
-IMG_SIZE    = os.getenv("IMAGE_SIZE", "1024x1024")   # input square
-IMG_QUALITY = os.getenv("IMAGE_QUALITY", "high")      # low | medium | high
+IMG_MODEL = OPENAI_IMAGE_MODEL
+IMG_SIZE = IMAGE_SIZE
+IMG_QUALITY = IMAGE_QUALITY
 IMAGE_SOURCE = "generate"
 
 
@@ -491,25 +496,9 @@ def _subject_from_tags(tags: set[str]) -> str:
         str:
             Subject description to be embedded in the image prompt.
     """
-    # several alternates per topic to reduce repetition
-    if any(t in tags for t in ("bitcoin", "btc")):
-        return _stable_choice("btc:"+",".join(sorted(tags)), [
-            "physical gold coin with B-like glyph over candlestick dashboard",
-            "blockchain city skyline forming a B-like silhouette",
-            "mining rig silhouettes with glowing coin reflections",
-        ])
-    if any(t in tags for t in ("ethereum", "eth")):
-        return _stable_choice("eth:"+",".join(sorted(tags)), [
-            "faceted crystal token above connected network nodes",
-            "abstract E-like shard hovering over smart contract code",
-            "layered rollup highways converging into a crystal core",
-        ])
+    # Tags alone cannot establish which asset the story is about.
     if "defi" in tags:
-        return _stable_choice("defi", [
-            "smart-contract scroll linking nodes in a decentralized web",
-            "liquidity pools as glowing reservoirs connected by pipes",
-            "yield farm fields with circuit-trace irrigation",
-        ])
+        return 'unmarked metal coins on a smart contract linked to a digital wallet'
     if "nft" in tags:
         return _stable_choice("nft", [
             "digital gallery of framed pixel artworks and avatars",
@@ -529,36 +518,31 @@ def _subject_from_tags(tags: set[str]) -> str:
             "capitol building columns with chain of blocks",
         ])
     if any(t in tags for t in ("security", "hack", "hacks", "exploit", "scam")):
-        return _stable_choice("sec", [
-            "shield and padlock protecting a chain of blocks",
-            "red-team versus blue-team on a network map",
-            "firewall grid deflecting rogue packets",
-        ])
+        return 'padlock and protective shield over a digital wallet'
     if any(t in tags for t in ("markets", "market", "price")):
-        return _stable_choice("mkt", [
-            "dashboard widgets with rising and falling candlesticks",
-            "ticker board and orderbook panels in a trading desk",
-            "macro arrows and heatmap tiles",
-        ])
+        return 'stacks of unmarked coins on a financial ledger'
     if any(t in tags for t in ("institutional", "etf", "fund", "bank")):
-        return _stable_choice("inst", [
-            "bank-style columns with blockchain ledger and ticker",
-            "ETF filing folder over market charts",
-            "vault door with token stacks",
-        ])
-    if "altcoins" in tags:
-        return _stable_choice("alts", [
-            "many colorful generic tokens orbiting a hub",
-            "token constellation connected by lines",
-            "coin carousel with varied icons (generic)",
-        ])
-    # default
-    return "stylized crypto scene with a generic coin and a blockchain network grid"
+        return 'bank vault door with a financial ledger and filing folders'
+    return 'a large unmarked metal cryptocurrency coin over a blockchain network grid'
+
 
 def _illustration_subject(title: str, tags: set[str]) -> str:
     '''Prefer the reported event over incidental tags without interpolating untrusted copy.'''
     article = {'title': title}
     event = specific_stock_topic(article)
+    bank = re.search(r'\b(?:banks?|banking|ECB)\b', title, re.I)
+    cyber = re.search(
+        r'\b(?:cyber(?:security|attacks?|threats?)?|hacks?|hacked|ransomware|phishing|security incidents?)\b',
+        title, re.I,
+    )
+    data_breach = re.search(
+        r'\b(?:(?:data|records) (?:was |were |is )?(?:breach(?:es|ed)?|leak(?:s|ed)?|exposed|stolen)|'
+        r'(?:breach of|leaks?|leaked|expose[sd]?|stolen) (?:\w+ ){0,4}(?:data|records))\b', title, re.I,
+    )
+    if bank and (cyber or data_breach):
+        return 'a bank vault door protected by a digital shield and padlock on the bank network'
+    if data_breach and event not in {'wallet', 'research'}:
+        return 'a broken padlock on a folder of private customer records beside a computer server'
     motifs = {
         'research': 'neural network diagram with a hidden circuit path under a magnifying glass',
         'wallet': 'hardware wallet beside a protective shield and an encrypted data file',
@@ -569,17 +553,33 @@ def _illustration_subject(title: str, tags: set[str]) -> str:
     }
     if event in motifs:
         return motifs[event]
-    if re.search(r'\b(?:regulation|regulators?|regulatory|proposed rules?|capital rules?|legislation)\b', title, re.I):
-        return 'scales of justice beside a legal document and blockchain nodes'
-    if re.search(r'\b(?:custody|transfers?|treasury|holdings?|reserves?|purchases?)\b', title, re.I):
-        return 'digital asset vault with token stacks and a secure ledger of transactions'
+    if cyber:
+        return 'a shield and padlock protecting a network of computer servers'
     assets = primary_story_assets(article)
+    if not assets and re.search(r'\bether supply\b', title, re.I):
+        assets = {'ethereum'}
+    if bank and not assets:
+        return 'a bank vault with an open financial ledger and stacked coins'
+    coin = 'an unmarked metal cryptocurrency coin'
     if assets == {'bitcoin'}:
-        return 'physical gold coin with a subtle B-like glyph over a connected blockchain network'
-    if assets == {'ethereum'}:
-        return 'faceted crystal token above connected smart contract nodes'
+        coin = 'a physical gold coin with a subtle B-like glyph'
+    elif assets == {'ethereum'}:
+        coin = 'a silver coin embossed with a faceted crystal diamond representing Ether'
+    if re.search(
+        r'\b(?:regulation|regulators?|regulatory|proposed rules?|capital rules?|legislation|bans?|forbids?)\b',
+        title, re.I,
+    ):
+        subject = coin if assets else 'a financial ledger'
+        return f'scales of justice beside a legal document and {subject}'
+    if re.search(
+        r'\b(?:custody|transfers?|treasury|holdings?|reserves?|purchases?|(?:ether|ethereum|eth) supply)\b',
+        title, re.I,
+    ):
+        if not assets and not re.search(r'\b(?:crypto(?:currency)?|digital assets?|tokens?|stablecoins?)\b', title, re.I):
+            return 'a vault door with an open financial ledger and a stack of banknotes'
+        return f'a digital asset vault with a financial ledger and {coin} prominently displayed'
     if assets:
-        return 'unmarked digital tokens over a connected blockchain network'
+        return f'{coin} over a connected blockchain network'
     return _subject_from_tags(tags)
 
 
@@ -606,7 +606,7 @@ def build_image_prompt(title: str, hashtags: str) -> str:
 
     Returns:
         str:
-            A prompt string suitable for GPT-Image generation.
+            A shared prompt for Grok and OpenAI image generation.
     """
     # normalize tags from hashtags only (we avoid injecting brand names from titles)
     tags = {t.strip().lower() for t in re.split(r"[#,]", hashtags or "") if t.strip()}
@@ -627,46 +627,28 @@ def build_image_prompt(title: str, hashtags: str) -> str:
 
     subject = _illustration_subject(title, tags)
 
-    # assemble — we hint at topic but forbid rendering text/logos/people
     return (
-        f"{style}. {composition}; {camera}. {lighting}. "
-        f"color palette: {palette}. "
-        f"Subject: {subject}. "
-        f"Keep it 16:9 friendly. {POLICY_GUARD}. "
-        f"Theme inspired by the article’s topic; do not include any brand logos or text."
+        f'Subject: {subject}. '
+        'Make this subject unmistakable at thumbnail size, fully visible in a 16:9 center crop. '
+        'Apply the style to its surfaces and lighting while preserving its recognizable shape. '
+        'Use a plain background. Omit unrelated objects, flags, other currencies, trading charts and prices. '
+        f'{style}. {composition}. {camera}. {lighting}. Color palette: {palette}. {POLICY_GUARD}.'
     )
 
 
 
 def _heroize_to_1536x1024(raw_bytes: bytes) -> str | None:
-    """
-    Convert image bytes into a WordPress hero JPEG (1536x1024), saved to a temp file.
-
-    Flow:
-        - Load bytes into PIL
-        - Convert to RGB
-        - Resize to 1536x1536
-        - Center-crop to 1536x1024
-        - Save as JPEG (quality=90) to a temp file
-
-    Args:
-        raw_bytes: Input image bytes.
-
-    Returns:
-        str | None:
-            Path to the saved JPEG file, or None on failure.
-    """
+    '''Center-crop square or landscape generations to a JPEG without stretching.'''
     try:
-        img = PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
-        # upscale square → 1536x1536 then center-crop to 1536x1024
-        img = img.resize((1536, 1536), PILImage.LANCZOS)
-        top = (1536 - 1024) // 2
-        img = img.crop((0, top, 1536, top + 1024))
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
-        img.save(tmp.name, format="JPEG", quality=90, optimize=True)
-        return tmp.name
-    except Exception as e:
-        print(f"⚠️  heroize failed: {e}")
+        with PILImage.open(io.BytesIO(raw_bytes)) as source:
+            hero = ImageOps.fit(source.convert('RGB'), (1536, 1024), method=PILImage.Resampling.LANCZOS)
+        output = io.BytesIO()
+        hero.save(output, format='JPEG', quality=90, optimize=True)
+        with tempfile.NamedTemporaryFile(delete=False, suffix='.jpg') as tmp:
+            tmp.write(output.getvalue())
+            return tmp.name
+    except Exception as exc:
+        logger.warning('[IMG] image preparation failed reason=%s', type(exc).__name__)
         return None
 
 
@@ -915,80 +897,25 @@ def fetch_unpublished(
             return rows
 
         return []
+
+
 def generate_image(title: str, hashtags: str) -> str | None:
-    """
-    Generate a new hero image using OpenAI Images and return a local JPEG path.
-
-    Flow:
-        - build_image_prompt(title, hashtags)
-        - client.images.generate(IMG_MODEL, prompt, IMG_SIZE, IMG_QUALITY)
-        - decode b64_json (preferred) or download from returned URL
-        - resize to 1536x1536 then center-crop to 1536x1024
-        - save to temp JPEG and return its path
-
-    Args:
-        title: Article title (prompt keying + mood inference).
-        hashtags: Hashtags string (topic extraction for prompt).
-
-    Returns:
-        str | None:
-            Local JPEG path (1536x1024) on success, else None.
-    """
-    prompt = build_image_prompt(title, hashtags)
-
-    # 1) call OpenAI Images API
+    '''Request one OpenAI image and return the prepared WordPress JPEG path.'''
     try:
-        resp = client.images.generate(
-            model=IMG_MODEL,        # "gpt-image-1"
-            prompt=prompt,
-            size=IMG_SIZE,          # "1024x1024"
-            quality=IMG_QUALITY,    # "low"
+        # A provider timeout may follow a completed generation. Avoid replaying it.
+        response = client.with_options(max_retries=0).images.generate(
+            model=IMG_MODEL,
+            prompt=build_image_prompt(title, hashtags),
+            size=IMG_SIZE,
+            quality=IMG_QUALITY,
             n=1,
         )
-    except Exception as e:
-        print(f"⚠️  GPT-Image-1 request failed: {e}")
+    except Exception as exc:
+        logger.warning('[IMG] provider=openai model=%s failed reason=%s', IMG_MODEL, type(exc).__name__)
         return None
 
-    # 2) extract bytes (b64 preferred; URL fallback)
-    raw_bytes = None
-    try:
-        d = resp.data[0]
-        if getattr(d, "b64_json", None):
-            raw_bytes = base64.b64decode(d.b64_json)
-        elif getattr(d, "url", None):
-            r = requests.get(
-                d.url,
-                timeout=20,
-                headers={"User-Agent": "CryptoCourierImageSelector/1.0"},
-            )
-            r.raise_for_status()
-            raw_bytes = r.content
-        else:
-            print("⚠️  GPT-Image-1 response had neither b64_json nor url.")
-            return None
-    except Exception as e:
-        print(f"⚠️  GPT-Image-1 decode/download failed: {e}")
-        return None
-
-    # 3) post-process to 1536x1024 hero
-    try:
-        img = PILImage.open(io.BytesIO(raw_bytes)).convert("RGB")
-
-        # upscale square to 1536x1536 (high-quality)
-        target_w = target_h = 1536
-        img = img.resize((target_w, target_h), PILImage.LANCZOS)
-
-        # center-crop to 1536x1024 (landscape)
-        crop_h = 1024
-        top = (target_h - crop_h) // 2
-        img = img.crop((0, top, target_w, top + crop_h))
-
-        tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".jpg")
-        img.save(tmp.name, format="JPEG", quality=90, optimize=True)
-        return tmp.name
-    except Exception as e:
-        print(f"⚠️  GPT-Image-1 post-process failed: {e}")
-        return None
+    raw = _image_result_bytes(response, 'openai')
+    return _heroize_to_1536x1024(raw) if raw else None
 
 
 IMAGE_PROVIDERS = {"grok", "openai"}
@@ -996,7 +923,7 @@ IMAGE_PROVIDERS = {"grok", "openai"}
 
 def _safe_img_reason(exc: Exception) -> str:
     text = str(exc)
-    for secret in (GROK_API_KEY, os.getenv("OPENAI_API_KEY")):
+    for secret in (BFL_API_KEY, GROK_API_KEY, os.getenv('OPENAI_API_KEY')):
         if secret:
             text = text.replace(secret, "[redacted]")
     text = re.sub(r"sk-[A-Za-z0-9_-]+", "[redacted]", text)
@@ -1026,7 +953,7 @@ def _image_result_bytes(resp: Any, provider: str) -> bytes | None:
             r.raise_for_status()
             return r.content
     except Exception as exc:
-        logger.warning("[IMG] provider=%s image decode/download failed reason=%s", provider, _safe_img_reason(exc))
+        logger.warning('[IMG] provider=%s image decode/download failed reason=%s', provider, type(exc).__name__)
         return None
     logger.warning("[IMG] provider=%s image response had no url or b64_json", provider)
     return None
@@ -1126,6 +1053,16 @@ def _generated_image_content(
     *,
     fallback_used: bool,
 ) -> tuple[bytes, str, dict[str, Any]] | None:
+    '''FLUX is exclusive to mandatory V2 rescue, outside legacy provider selection.'''
+    if provider == 'flux':
+        if not BFL_IMAGE_ENABLED or not BFL_API_KEY:
+            return None
+        content, credits = flux.generate_hero(build_image_prompt(title, hashtags), BFL_API_KEY)
+        logger.info('[IMG] provider=flux selected model=%s', flux.MODEL)
+        return content, 'flux-' + hashlib.sha256(content).hexdigest()[:16] + '.jpg', {
+            'provider': 'flux', 'image_model': flux.MODEL, 'openai_fallback_used': False,
+            'query': '', 'score': None, 'credit_text': '', 'flux_reported_credits': credits,
+        }
     provider = _normalize_image_provider(provider, default="openai")
     if provider == "grok":
         selected = _grok_image_content(title, hashtags)
@@ -1190,26 +1127,18 @@ def _legacy_upload_image(url: str | None, title: str, hashtags: str, *, force_ge
     if not force_generate and url and _source_images_enabled():
         local = edit_image_from_url(url, title, hashtags)
         if local:
-            with open(local, "rb") as fh:
-                content = fh.read()
-            filename = os.path.basename(local)
-            try: os.unlink(local)
-            except OSError: pass
-            print("[IMG] Edited feed photo via gpt-image-1 (1024→1536x1024).")
+            content, filename = _read_temp_image(local)
+            logger.info('[IMG] Edited feed photo via model=%s', IMG_MODEL)
 
     if source_edit_skipped:
         _log_source_images_disabled()
 
     # B) If no content yet, fall back to GENERATION
     if content is None:
-        local = generate_image(title, hashtags)  # your existing gpt-image-1 or DALL·E-2 path
+        local = generate_image(title, hashtags)
         if local:
-            with open(local, "rb") as fh:
-                content = fh.read()
-            filename = os.path.basename(local)
-            try: os.unlink(local)
-            except OSError: pass
-            print("[IMG] Generated image (fallback).")
+            content, filename = _read_temp_image(local)
+            logger.info('[IMG] Generated fallback via model=%s', IMG_MODEL)
         else:
             print("⚠️  No image available — posting without featured image.")
             return None
@@ -1223,14 +1152,15 @@ def _legacy_upload_image(url: str | None, title: str, hashtags: str, *, force_ge
 
 
 def _read_temp_image(local_path: str) -> tuple[bytes, str]:
-    with open(local_path, "rb") as fh:
-        content = fh.read()
-    filename = os.path.basename(local_path)
+    '''Read the prepared image and always attempt to remove its temporary file.'''
     try:
-        os.unlink(local_path)
-    except OSError:
-        pass
-    return content, filename
+        with open(local_path, 'rb') as fh:
+            return fh.read(), os.path.basename(local_path)
+    finally:
+        try:
+            os.unlink(local_path)
+        except OSError as exc:
+            logger.warning('[IMG] temporary image cleanup failed reason=%s', type(exc).__name__)
 
 
 def _openai_image_content(
@@ -1262,9 +1192,10 @@ def _openai_image_content(
     local = generate_image(title, hashtags)
     if local:
         content, filename = _read_temp_image(local)
-        logger.info("[IMG] provider=openai selected fallback=%s source_edit=False", fallback_used)
+        logger.info('[IMG] provider=openai selected model=%s fallback=%s source_edit=False', IMG_MODEL, fallback_used)
         return content, filename, {
             "provider": "openai",
+            'image_model': IMG_MODEL,
             "query": "",
             "score": None,
             "credit_text": "",
@@ -1538,6 +1469,11 @@ def _upload_v2_stock_route(
         generation_attempts.append(provider)
         try:
             generated = _generated_image_content(provider, title, hashtags, fallback_used=fallback_used)
+        except flux.FluxFailure as exc:
+            logger.warning('[IMG-V2] provider=flux model=%s reason=%s', flux.MODEL, exc.reason)
+            if exc.reason == 'moderated':
+                summary['generation_blocked_reason'] = 'flux_moderated'
+            return None
         except Exception as exc:
             logger.warning(
                 '[IMG-V2] image generation failed provider=%s error_type=%s', provider, type(exc).__name__,
@@ -1707,11 +1643,15 @@ def _upload_v2_stock_route(
     final_rescue_allowed = IMAGE_REQUIRE_FEATURED_IMAGE and generation_allowed
     summary['final_generation_rescue_allowed'] = final_rescue_allowed
     if final_rescue_allowed:
-        logger.info('[IMG-V2] final_generation_rescue_allowed=true stock_stages_exhausted=true')
-        for provider in ("grok", "openai"):
+        providers = flux.rescue_order(BFL_IMAGE_ENABLED, BFL_API_KEY)
+        logger.info('[IMG-V2] final_generation_rescue_allowed=true stock_stages_exhausted=true order=%s',
+                    ','.join(providers))
+        for provider in providers:
             selected = generate(provider, fallback_used=provider == 'openai')
             if selected:
                 return finish(_upload_prepared_image(selected, article, image_meta))
+            if summary['generation_blocked_reason']:
+                break
         return finish((None, image_meta))
 
     selected = None
@@ -2736,6 +2676,7 @@ def publish_news_to_wp() -> dict[str, int | str]:
                     result = wordpress_publisher._metadata_failure(None, None, exc)
                 else:
                     guard = PublicationDuplicateGuard(raw_id, mode=DUPLICATE_ENFORCEMENT_MODE)
+                    guard.rich_article = item
                     try:
                         with guard.hold():
                             guard.check()

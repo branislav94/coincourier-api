@@ -38,11 +38,28 @@ legacy audit cannot overwrite the new policy evidence.
 
 The engine computes classification and confirmation without branching on mode.
 Shadow persists/logs `would_reject_duplicate` or `would_continue`, then processing
-and publication continue. Only enforce applies terminal rejection. Shadow
-never disposes a claim, defers publication or takes the publication mutex.
+and publication continue. Only enforce applies terminal rejection for this policy.
+Shadow alone never disposes a claim, defers publication or takes the publication mutex.
 `DUPLICATE_SHADOW_ENABLED` does not gate the new shared policy; semantic flags
 retain their own meaning. Shadow evaluation/audit failures are sanitized and
 nonblocking.
+
+### Optional SEC filing check
+
+`SEC_FILING_DEDUP_ENABLED` defaults to `false`. Set it to `true` on all publishers
+for the same site to check SEC reports before image selection and again before
+WordPress creation. This check uses the existing duplicate audit schema and
+publication mutex even when the broader policy runs in `shadow`. Setting
+`DUPLICATE_ENFORCEMENT_MODE=off` disables both checks.
+
+Within `DUPLICATE_LOOKBACK_HOURS` (72 by default), a prior published WordPress
+post must have a verified identity and the same SEC registrant and filing
+accession. The rule blocks identical titles with identical article bodies or
+matching treasury reports with the same issuer, asset and exact holding amount.
+A shared citation alone is insufficient. The audit records `identical_sec_copy`
+or `identical_sec_holding` before rejection. Lock or audit failures defer publication.
+Set `SEC_FILING_DEDUP_ENABLED=false` to disable this check without changing
+the broader policy. Previously consumed duplicates remain closed.
 
 `duplicate_detection/enforcement.py:assess_duplicate_enforcement` reloads the
 original raw source and fresh candidate rows. Only credible rich-backed prior

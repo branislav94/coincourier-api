@@ -14,6 +14,7 @@ from image_search.models import DownloadedImage, ImageCandidate
 from image_search.provider import ImageSearchProvider, ProviderUnavailable
 from publishing import PublicationArticle, PublicationContext, PublicationImage
 from publishing.wordpress import media, publisher
+from publishing.wordpress.stock_library import StockLibraryResult
 
 
 ARTICLE = {
@@ -245,6 +246,7 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertEqual(route.loader.calls, [(failed.provider, failed.usable_url), (unattempted.provider, unattempted.usable_url)])
         route.generate.assert_not_called()
 
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
     def test_metadata_failure_never_permits_reupload_or_generation_for_partial_search(self) -> None:
         '''Only fresh stock reaches WordPress even if metadata updates fail on both available photos.'''
         tier_zero = stock('pexels', '321', 0.97)
@@ -353,10 +355,15 @@ class FeaturedStockRescueTests(unittest.TestCase):
         route.generate.assert_not_called()
 
     @staticmethod
-    def generated(provider: str):
-        return b"generated", f"{provider}.jpg", {"provider": "grok-image" if provider == "grok" else "openai", "credit_text": ""}
+    def generated(provider: str) -> tuple[bytes, str, dict[str, str]]:
+        '''Return the image metadata emitted by the chosen generator.'''
+        meta = {'provider': 'grok-image' if provider == 'grok' else provider, 'credit_text': ''}
+        if provider == 'flux':
+            meta['image_model'] = 'flux-3-image-klein'
+        return b'generated', f'{provider}.jpg', meta
 
-    def test_required_grok_rescue_is_blocked_after_edge_failure(self) -> None:
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
+    def test_required_generation_is_blocked_after_edge_failure(self) -> None:
         '''A blocked provider cannot count as an empty result, even with no safe local options.'''
         unsafe = stock("pexels", "161", 0.60)
         unsafe.license_name = "unknown"
@@ -378,6 +385,102 @@ class FeaturedStockRescueTests(unittest.TestCase):
         self.assertEqual(route.loader.calls, [])
         route.generate.assert_not_called()
         route.upload.assert_not_called()
+
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
+    def test_flux_runs_first_once_after_all_stock_stages_exhausted(self) -> None:
+        '''Stop at the first usable result and report exactly the providers attempted.'''
+        for winner, attempts in (
+            ('flux', ['flux']), ('grok', ['flux', 'grok']),
+            ('openai', ['flux', 'grok', 'openai']), ('', ['flux', 'grok', 'openai']),
+        ):
+            results = {winner: self.generated(winner)} if winner else {}
+            if winner != 'flux':
+                results['flux'] = publisher.flux.FluxFailure('task_failed')
+            with (
+                self.subTest(winner=winner),
+                self.route([FixtureProvider('pexels')], require=True, generation_results=results) as route,
+            ):
+                media_id, meta = self.upload()
+                self.assertTrue(meta['stock_search_exhausted'])
+                self.assertEqual(meta['stock_library_status'], 'exhausted')
+                self.assertTrue(meta['emergency_exhausted'])
+                self.assertEqual(meta['generation_blocked_reason'], '')
+                self.assertEqual([call.args[0] for call in route.generate.call_args_list], attempts)
+                self.assertLess(route.events.index(('rescue_completed', True)), route.events.index(('generated', 'flux')))
+                self.assertEqual(meta['generation_attempts'], attempts)
+                self.assertEqual(meta['generation_succeeded'], winner)
+                self.assertEqual(meta['final_image_source'], 'grok-image' if winner == 'grok' else winner)
+                self.assertEqual(meta['final_image_failure'], not winner)
+                self.assertEqual(meta['openai_fallback_used'], winner == 'openai')
+                self.assertEqual(media_id, 701 if winner else None)
+                self.assertEqual(route.upload.call_count, 1 if winner else 0)
+                if winner == 'flux':
+                    self.assertEqual(meta['image_model'], 'flux-3-image-klein')
+
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
+    def test_flux_upload_failure_cannot_trigger_more_generation(self) -> None:
+        '''WordPress failure happens after FLUX has returned a usable image.'''
+        results = {'flux': self.generated('flux'), 'grok': self.generated('grok')}
+        with self.route([FixtureProvider('pexels')], require=True, generation_results=results) as route:
+            route.upload.side_effect = RuntimeError('upload failed')
+            media_id, meta = self.upload()
+        self.assertIsNone(media_id)
+        self.assertTrue(meta['final_image_failure'])
+        self.assertEqual(meta['final_image_source'], '')
+        self.assertEqual(meta['generation_succeeded'], 'flux')
+        self.assertEqual(meta['generation_attempts'], ['flux'])
+        route.generate.assert_called_once()
+        route.upload.assert_called_once()
+
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
+    def test_flux_moderation_stops_generation(self) -> None:
+        '''A moderated prompt must never be forwarded to another image provider.'''
+        results = {'flux': publisher.flux.FluxFailure('moderated'), 'grok': self.generated('grok')}
+        with self.route([FixtureProvider('pexels')], require=True, generation_results=results) as route:
+            media_id, meta = self.upload()
+        self.assertIsNone(media_id)
+        self.assertTrue(meta['final_image_failure'])
+        self.assertEqual(meta['generation_attempts'], ['flux'])
+        self.assertEqual(meta['generation_blocked_reason'], 'flux_moderated')
+        self.assertEqual(meta['generation_succeeded'], '')
+        route.upload.assert_not_called()
+
+    def test_flux_requires_configured_key_and_mandatory_v2_route(self) -> None:
+        '''Missing credentials, rollback or optional media retain the existing Grok route.'''
+        for key, enabled, engine, required in (
+            ('', True, 'v2', True), ('fixture', False, 'v2', True),
+            ('fixture', True, 'v1', True), ('fixture', True, 'v2', False),
+        ):
+            with (
+                self.subTest(key_present=bool(key), enabled=enabled, engine=engine, required=required),
+                patch.multiple(publisher, BFL_API_KEY=key, BFL_IMAGE_ENABLED=enabled),
+                patch.object(publisher, '_stock_image_content_v1', return_value=None),
+                self.route([FixtureProvider('pexels')], engine=engine, require=required,
+                           generation_results={'grok': self.generated('grok')}) as route,
+            ):
+                media_id, meta = self.upload()
+                self.assertEqual(media_id, 701)
+                self.assertEqual(meta['provider'], 'grok-image')
+                self.assertEqual([call.args[0] for call in route.generate.call_args_list], ['grok'])
+
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
+    def test_stock_library_and_rescue_take_priority_over_flux(self) -> None:
+        '''A fresh candidate, verified attachment or rescue bypasses every generator.'''
+        for stage, score in (('strict', 0.94), ('library', 0.68), ('rescue', 0.68)):
+            provider = FixtureProvider('pexels', [stock('pexels', '162', score)])
+            selected = (601, {'provider': 'pexels', 'stock_library_reused': True})
+            library = StockLibraryResult('selected', selected) if stage == 'library' else StockLibraryResult('exhausted')
+            with (
+                self.subTest(stage=stage), self.route([provider], require=True) as route,
+                patch.object(publisher, 'reuse_published_stock', return_value=library) as reuse,
+            ):
+                media_id, meta = self.upload()
+                self.assertEqual(media_id, 601 if stage == 'library' else 701)
+                self.assertEqual(meta['strict_stock_selected'], stage == 'strict')
+                self.assertEqual(reuse.called, stage != 'strict')
+                self.assertEqual(route.rescue.called, stage == 'rescue')
+                self.assertEqual(meta['generation_attempts'], [])
+                route.generate.assert_not_called()
 
     def test_required_stock_mode_grok_failure_uses_openai_even_normal_fallback_disabled(self) -> None:
         with self.route([FixtureProvider('pexels')], require=True, mode='stock', fallback_enabled=False,
@@ -423,6 +526,7 @@ class FeaturedStockRescueTests(unittest.TestCase):
                 self.assertEqual(route.loader.calls, [])
                 route.generate.assert_not_called()
 
+    @patch.multiple(publisher, BFL_API_KEY='fixture', BFL_IMAGE_ENABLED=True)
     def test_unchecked_stock_after_rescue_limit_blocks_both_generation_paths(self) -> None:
         '''One exhausted attempt does not rule out the next eligible stock image.'''
         for required in (False, True):
